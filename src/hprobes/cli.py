@@ -277,15 +277,46 @@ def _extract_answer_letter(text: str, options: dict) -> str | None:
     return None
 
 
-def _build_prompt(sample: dict, options_key: str, mode: str = "mcq") -> str:
-    """Build a text prompt. MCQ: question + options. Open: question only."""
+def _build_prompt(
+    sample: dict,
+    options_key: str,
+    mode: str = "mcq",
+    tokenizer=None,
+    use_chat_template: bool = False,
+) -> str:
+    """Build a text prompt. MCQ: question + options. Open: question only.
+
+    With ``use_chat_template`` the model's own chat template is used and
+    thinking is disabled when the template supports it. This is required for
+    instruction-tuned reasoning models (Gemma 4 / MedGemma 2), whose raw-text
+    behaviour differs sharply from their chat behaviour.
+    """
     question = sample.get("question") or sample.get("prompt", "")
     if mode == "mcq":
         options = sample.get(options_key, {})
         opt_lines = [f"{k}) {v}" for k, v in options.items()]
-        return question + "\n" + "\n".join(opt_lines) + "\nAnswer:"
+        content = question + "\n" + "\n".join(opt_lines)
+        plain = content + "\nAnswer:"
     else:
-        return question.strip() + "\n\nAnswer:"
+        content = question.strip()
+        plain = content + "\n\nAnswer:"
+
+    if use_chat_template and tokenizer is not None and getattr(tokenizer, "chat_template", None):
+        messages = [{"role": "user", "content": content}]
+        try:
+            return tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            return tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+    return plain
 
 
 def _normalize_answer(s: str) -> str:
@@ -328,9 +359,6 @@ def _judge_open_ended(response: str, ground_truth=None, refusal_mode: bool = Fal
 
     if refusal_mode:
         return is_refusal
-
-    if is_refusal:
-        return False
 
     if ground_truth is None:
         return False
@@ -387,6 +415,7 @@ def _filter_consistent(
     batch_size: int = 1,
     save_path: str = "",
     refusal_mode: bool = False,
+    use_chat_template: bool = False,
 ) -> list:
     """Consistency filter: keep only questions where model is 100% consistent.
 
@@ -422,7 +451,13 @@ def _filter_consistent(
             valid_letters = list(options.keys())
             if ground_truth not in valid_letters:
                 continue
-            prompt = _build_prompt(sample, options_key, "mcq")
+            prompt = _build_prompt(
+                sample,
+                options_key,
+                "mcq",
+                tokenizer=tokenizer,
+                use_chat_template=use_chat_template,
+            )
         else:
             gt = None
             if not refusal_mode:
@@ -443,7 +478,13 @@ def _filter_consistent(
                     gt = [gt["value"]] + (list(gt_aliases) if gt_aliases else [])
                 if not gt or (isinstance(gt, str) and not gt.strip()):
                     continue
-            prompt = _build_prompt(sample, options_key, "open")
+            prompt = _build_prompt(
+                sample,
+                options_key,
+                "open",
+                tokenizer=tokenizer,
+                use_chat_template=use_chat_template,
+            )
 
         valid.append((sample, prompt, gt))
 
@@ -557,6 +598,7 @@ def _causal_validation_run(
     answer_key: str,
     max_new_tokens: int,
     alphas: List[float],
+    use_chat_template: bool = False,
 ) -> Dict[float, float]:
     """Run causal validation for a set of neurons and return {alpha: correctness_rate}.
 
@@ -570,7 +612,16 @@ def _causal_validation_run(
     tokenizer.padding_side = "left"
 
     # Build prompts once
-    prompts = [_build_prompt(s, "options", "open") for s in val_subset]
+    prompts = [
+        _build_prompt(
+            s,
+            "options",
+            "open",
+            tokenizer=tokenizer,
+            use_chat_template=use_chat_template,
+        )
+        for s in val_subset
+    ]
     ground_truths = []
     for s in val_subset:
         gt = s.get(open_answer)
@@ -790,8 +841,16 @@ def cmd_run(args: argparse.Namespace) -> None:
             batch_size=args.gen_batch_size or args.batch_size,
             save_path=out_path,
             refusal_mode=args.judge == "refusal",
+            use_chat_template=getattr(args, "chat_template", False),
         )
         print(f"  Consistent:  {len(samples)} samples after filtering")
+
+        # Release generation KV-cache blocks before CETT extraction; a large
+        # gen-batch can otherwise leave the allocator with too little headroom.
+        import torch as _torch
+
+        if _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
 
         if not samples:
             print("  Error: no consistent samples — try more input samples or lower l1_C")
@@ -874,6 +933,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                     answer_key,
                     args.max_new_tokens_consistency,
                     alphas,
+                    use_chat_template=getattr(args, "chat_template", False),
                 )
                 for a in alphas:
                     all_h_rates[a].append(h_rates[a])
@@ -932,6 +992,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                     answer_key,
                     args.max_new_tokens_consistency,
                     alphas,
+                    use_chat_template=getattr(args, "chat_template", False),
                 )
                 for alpha in alphas:
                     print(f"    α={alpha:.1f} → {r_rates[alpha]:.3f}")
@@ -1910,6 +1971,13 @@ def main() -> None:
         choices=["rule", "refusal"],
         default="rule",
         help="Judge method: rule (normalized substring match) or refusal (uncertainty detection for NonExist). Default: rule.",
+    )
+    run_p.add_argument(
+        "--chat-template",
+        action="store_true",
+        dest="chat_template",
+        help="Use the tokenizer chat template for open-ended generation and disable "
+        "thinking when supported (recommended for Gemma 4 / MedGemma 2).",
     )
 
     # ── hprobes moe ────────────────────────────────────────────────────────────
