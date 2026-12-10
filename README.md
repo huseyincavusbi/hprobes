@@ -90,6 +90,21 @@ probe = HProbes.load("results/gemma_medqa", model, tokenizer)
 probe.score_on(new_samples, options_key="choices", answer_key="answer")
 ```
 
+## Citation
+
+If you use `hprobes` or the H-Neuron protocol, please cite:
+
+```bibtex
+@misc{cavus2026hallucinationneuronstheminvestigation,
+      title={Hallucination Neurons and Where to Find Them: An Investigation into the existence of Hallucination Neurons},
+      author={Huseyin Cavus and Sebin Sabu and Joshua Spear and Jaskaran Singh Kawatra and Pavithra Rajendran},
+      year={2026},
+      eprint={2609.29781},
+      archivePrefix={arXiv},
+      primaryClass={cs.AI},
+      url={https://arxiv.org/abs/2609.29781},
+}
+```
 
 ## Acknowledgements
 
