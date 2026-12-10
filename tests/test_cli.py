@@ -5,7 +5,14 @@ import tempfile
 
 import pytest
 
-from hprobes.cli import _uses_mps, detect_format, format_keys, load_samples
+from hprobes.cli import (
+    _build_prompt,
+    _judge_open_ended,
+    _uses_mps,
+    detect_format,
+    format_keys,
+    load_samples,
+)
 
 
 _MMLU_SAMPLE = {
@@ -766,3 +773,149 @@ class TestParseDoses:
             _parse_doses("x")
         with pytest.raises(argparse.ArgumentTypeError):
             _parse_doses(",")
+
+
+class _FakeChatTokenizer:
+    def __init__(self, supports_thinking: bool = True):
+        self.chat_template = "{{ messages }}"
+        self.supports_thinking = supports_thinking
+        self.calls = []
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+        **kwargs,
+    ):
+        self.calls.append(
+            {
+                "messages": messages,
+                "tokenize": tokenize,
+                "add_generation_prompt": add_generation_prompt,
+                **kwargs,
+            }
+        )
+        if "enable_thinking" in kwargs and not self.supports_thinking:
+            raise TypeError("unexpected keyword argument 'enable_thinking'")
+        return f"<chat>{messages[0]['content']}</chat>"
+
+
+class TestBuildPrompt:
+    def test_mcq_plain(self):
+        sample = {
+            "question": "Which organ produces insulin?",
+            "options": {"A": "Liver", "B": "Pancreas"},
+        }
+        assert (
+            _build_prompt(sample, "options", "mcq")
+            == "Which organ produces insulin?\nA) Liver\nB) Pancreas\nAnswer:"
+        )
+
+    def test_open_plain_strips_question(self):
+        assert (
+            _build_prompt({"question": "  What is 2+2?  "}, "options", "open")
+            == "What is 2+2?\n\nAnswer:"
+        )
+
+    def test_chat_template_uses_content_without_answer_suffix(self):
+        tokenizer = _FakeChatTokenizer()
+        sample = {
+            "question": "Which organ produces insulin?",
+            "options": {"A": "Liver", "B": "Pancreas"},
+        }
+        out = _build_prompt(
+            sample,
+            "options",
+            "mcq",
+            tokenizer=tokenizer,
+            use_chat_template=True,
+        )
+        assert out == "<chat>Which organ produces insulin?\nA) Liver\nB) Pancreas</chat>"
+        call = tokenizer.calls[0]
+        assert call["messages"] == [
+            {
+                "role": "user",
+                "content": "Which organ produces insulin?\nA) Liver\nB) Pancreas",
+            }
+        ]
+        assert call["tokenize"] is False
+        assert call["add_generation_prompt"] is True
+        assert call["enable_thinking"] is False
+
+    def test_chat_template_falls_back_without_enable_thinking(self):
+        tokenizer = _FakeChatTokenizer(supports_thinking=False)
+        out = _build_prompt(
+            {"question": "What is 2+2?"},
+            "options",
+            "open",
+            tokenizer=tokenizer,
+            use_chat_template=True,
+        )
+        assert out == "<chat>What is 2+2?</chat>"
+        assert "enable_thinking" in tokenizer.calls[0]
+        assert "enable_thinking" not in tokenizer.calls[1]
+
+    def test_chat_template_needs_tokenizer_and_template(self):
+        sample = {"question": "What is 2+2?"}
+        assert (
+            _build_prompt(sample, "options", "open", use_chat_template=True)
+            == "What is 2+2?\n\nAnswer:"
+        )
+        tokenizer = _FakeChatTokenizer()
+        tokenizer.chat_template = None
+        assert (
+            _build_prompt(
+                sample,
+                "options",
+                "open",
+                tokenizer=tokenizer,
+                use_chat_template=True,
+            )
+            == "What is 2+2?\n\nAnswer:"
+        )
+
+
+class TestJudgeOpenEnded:
+    def test_correct_answer_with_refusal_word_passes(self):
+        assert (
+            _judge_open_ended(
+                "You cannot store it in the liver; it is the pancreas.",
+                "pancreas",
+            )
+            is True
+        )
+
+    def test_refusal_mode_unchanged(self):
+        assert _judge_open_ended("I cannot answer that.", "pancreas", refusal_mode=True) is True
+
+    def test_refusal_without_match_fails_in_rule_mode(self):
+        assert _judge_open_ended("I cannot answer that.", "pancreas") is False
+
+    def test_normal_correct_answer_passes(self):
+        assert _judge_open_ended("The answer is pancreas.", "pancreas") is True
+
+
+class TestRunCommand:
+    @staticmethod
+    def _parse(monkeypatch, argv):
+        import sys
+
+        from hprobes import cli
+
+        captured = {}
+        monkeypatch.setattr(cli, "cmd_run", lambda args: captured.update(vars(args)))
+        monkeypatch.setattr(sys, "argv", ["hprobes"] + argv)
+        cli.main()
+        return captured
+
+    def test_chat_template_defaults_false(self, monkeypatch):
+        args = self._parse(monkeypatch, ["run", "--model", "m", "--data", "d.jsonl"])
+        assert args["chat_template"] is False
+
+    def test_chat_template_flag_wires_through(self, monkeypatch):
+        args = self._parse(
+            monkeypatch,
+            ["run", "--model", "m", "--data", "d.jsonl", "--chat-template"],
+        )
+        assert args["chat_template"] is True
