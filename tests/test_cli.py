@@ -1322,3 +1322,130 @@ class TestStageCommands:
         assert cv["h_neurons"]["0.0"]["mean"] == 0.5
         assert seen["neurons"] == [(0, 0)]
         assert seen["subset_n"] == 4
+
+
+class TestGridCLI:
+    @staticmethod
+    def _parse(monkeypatch, attr, argv):
+        import sys
+
+        from hprobes import cli
+
+        captured = {}
+        monkeypatch.setattr(cli, attr, lambda args: captured.update(vars(args)))
+        monkeypatch.setattr(sys, "argv", ["hprobes"] + argv)
+        cli.main()
+        return captured
+
+    def test_fit_parses_grid_and_jobs(self, monkeypatch):
+        args = self._parse(
+            monkeypatch,
+            "cmd_fit",
+            [
+                "fit",
+                "--features",
+                "f",
+                "--output",
+                "o",
+                "--l1-c-grid",
+                "0.1,0.5,1.0",
+                "--l1-jobs",
+                "4",
+            ],
+        )
+        assert args["l1_c_grid"] == [0.1, 0.5, 1.0]
+        assert args["l1_jobs"] == 4
+
+    def test_run_parses_grid_and_jobs(self, monkeypatch):
+        args = self._parse(
+            monkeypatch,
+            "cmd_run",
+            [
+                "run",
+                "--model",
+                "m",
+                "--data",
+                "d",
+                "--l1-c-grid",
+                "0.5,1.0",
+                "--l1-jobs",
+                "2",
+            ],
+        )
+        assert args["l1_c_grid"] == [0.5, 1.0]
+        assert args["l1_jobs"] == 2
+
+    def test_single_l1_c_default_unchanged(self, monkeypatch):
+        args = self._parse(monkeypatch, "cmd_run", ["run", "--model", "m", "--data", "d"])
+        assert args["l1_c"] == 1.0
+        assert args["l1_c_grid"] is None
+        assert args["l1_jobs"] == 1
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["fit", "--features", "f", "--output", "o", "--l1-c-grid", "0.5,abc"],
+            ["fit", "--features", "f", "--output", "o", "--l1-c-grid", "0.5,0"],
+            ["fit", "--features", "f", "--output", "o", "--l1-c-grid", "0.5,-1"],
+            ["fit", "--features", "f", "--output", "o", "--l1-c-grid", "0.5,0.5"],
+            ["fit", "--features", "f", "--output", "o", "--l1-c-grid", ""],
+            ["fit", "--features", "f", "--output", "o", "--l1-jobs", "0"],
+            ["run", "--model", "m", "--data", "d", "--l1-c-grid", "bad"],
+        ],
+    )
+    def test_rejects_invalid_grid_args(self, monkeypatch, argv):
+        import sys
+
+        from hprobes import cli
+
+        monkeypatch.setattr(sys, "argv", ["hprobes"] + argv)
+        with pytest.raises(SystemExit):
+            cli.main()
+
+    def test_cmd_fit_grid_saves_variants_and_grid_json(self, tmp_path, monkeypatch):
+        import argparse
+
+        from hprobes import cli
+        from hprobes.rows import save_rows
+        from test_grid import _artifact
+
+        def _fail(*args, **kwargs):
+            raise AssertionError("cmd_fit grid must not load a model")
+
+        monkeypatch.setattr(cli, "_load_model", _fail)
+        art = _artifact("live")
+        features = str(tmp_path / "features")
+        save_rows(art, features)
+        out = str(tmp_path / "probe")
+        args = argparse.Namespace(
+            features=features,
+            output=out,
+            l1_c=1.0,
+            top_k=0,
+            auto_safety=0.8,
+            validation_split=0.2,
+            seed=42,
+            solver="auto",
+            no_predictions=False,
+            check_l2=False,
+            stability=False,
+            stability_n_jobs=None,
+            correlation=False,
+            cluster=False,
+            l1_c_grid=[0.5, 1.0],
+            l1_jobs=2,
+        )
+        cli.cmd_fit(args)
+        for label in ("C0.5", "C1.0"):
+            assert (tmp_path / f"probe.{label}.json").exists()
+            assert (tmp_path / f"probe.{label}.safetensors").exists()
+            doc = json.loads((tmp_path / f"probe.{label}.json").read_text())
+            assert doc["config"]["l1_C"] == float(label[1:])
+            assert doc["fit"]["n_h_neurons"] == doc["score"]["n_h_neurons"]
+        assert not (tmp_path / "probe.C1.json").exists()
+        grid = json.loads((tmp_path / "probe.grid.json").read_text())
+        assert grid["selected_C"] in (0.5, 1.0)
+        assert [r["label"] for r in grid["results"]] == ["C0.5", "C1.0"]
+        assert sum(r["selected"] for r in grid["results"]) == 1
+        assert grid["selected_probe"] == f"{out}.C{grid['selected_C']}"
+        assert all(r["saved_json"] for r in grid["results"])

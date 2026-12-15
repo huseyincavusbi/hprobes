@@ -1093,6 +1093,23 @@ class TestExtractRefitEquivalence:
             art2.meta["model_fp"], art2.samples, cfg
         )
 
+    def test_fit_grid_matches_inline_single_c(self):
+        a = HProbes(MODEL, TOK, l1_C=10)
+        a.fit(SAMPLES, options_key="options", answer_key="answer")
+        result = HProbes(MODEL, TOK).fit_grid(
+            SAMPLES,
+            [10],
+            n_jobs=1,
+            options_key="options",
+            answer_key="answer",
+        )
+        assert len(result) == 1
+        b = result[0]
+        assert b.h_neurons_ == a.h_neurons_
+        assert b.accuracy_ == pytest.approx(a.accuracy_)
+        assert b.score_results_["auroc"] == pytest.approx(a.score()["auroc"])
+        assert result.summary["selected_C"] == 10.0
+
 
 class TestResponseRefitEquivalence:
     """Issue #26: responses split path reproduces fit_from_responses exactly."""
@@ -1155,6 +1172,16 @@ class TestResponseRefitEquivalence:
         if a._clf is not None:
             np.testing.assert_allclose(c._clf.coef_, a._clf.coef_)
         assert c._predictions_ == a._predictions_
+
+    def test_fit_from_responses_grid_matches_single_c(self):
+        a, _, _ = self._pair()
+        result = HProbes(MODEL, TOK).fit_from_responses_grid(self.SAMPLES, [10], n_jobs=1)
+        b = result[0]
+        assert b.h_neurons_ == a.h_neurons_
+        assert b.accuracy_ == pytest.approx(a.accuracy_)
+        if a._clf is not None:
+            np.testing.assert_allclose(b._clf.coef_, a._clf.coef_)
+        assert b.score_results_["auroc"] == pytest.approx(a.score()["auroc"])
 
     def test_save_load_preserves_response_validation_context(self, tmp_path):
         a, _, _ = self._pair()

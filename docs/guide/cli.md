@@ -39,6 +39,8 @@ hprobes run \
 | `--dtype` | `auto` | Precision: `auto`, `float16`, `bfloat16`, `float32` |
 | `--attn-implementation` | `auto` | Attention implementation: `auto`, `eager`, `sdpa`, `flash_attention_2` |
 | `--l1-c` | `0.5` | Inverse L1 regularisation strength (Python API default is `0.01`) |
+| `--l1-c-grid` | — | Comma-separated positive C values to fit in parallel; reports all C results and runs causal validation only on the selected C |
+| `--l1-jobs` | `1` | Parallel CPU jobs for `--l1-c-grid` (memmapped features, one BLAS thread per worker) |
 | `--seed` | `42` | Random seed |
 | `--layer-stride` | `1` | Sample every Nth layer |
 | `--validation-split` | `0.2` | Fraction held out for validation |
@@ -127,6 +129,22 @@ hprobes fit \
 ```
 
 Supports `--l1-c`, `--top-k`, `--validation-split`, `--seed`, `--solver`, `--l2`, `--stability`, `--stability-n-jobs`, `--correlation`, `--cluster`, and `--no-predictions`. Writes `<output>.json`, `<output>.safetensors`, and `<output>.predictions.jsonl`.
+
+### Parallel L1 C-grid
+
+Pass `--l1-c-grid` (with optional `--l1-jobs N`) to fit several L1 `C` values on the same cached rows. The feature matrix and train/validation split are built once; full-feature `C` grids use joblib memmapping and one BLAS thread per worker, so `--l1-jobs 4` does not duplicate the feature matrix across workers.
+
+```bash
+hprobes fit \
+  --features features/triviaqa_2k \
+  --l1-c-grid 0.1,0.5,1.0 \
+  --l1-jobs 4 \
+  --output results/triviaqa_2k
+```
+
+Each `C` is saved separately (`<output>.C0.1.json`, `<output>.C0.1.safetensors`, ..., `<output>.C1.0.json`), and `<output>.grid.json` records every `C`'s validation AUROC, balanced accuracy, neuron count, layer distribution, selected neuron list, fit time, and peak-memory estimate. The selected `C` is chosen by held-out validation AUROC (balanced accuracy tie-break) and recorded as `selected_C`; selection is never made on the evaluation set. Diagnostics such as `--stability` and `--correlation` run per `C` after the parallel fits, avoiding nested parallelism.
+
+`hprobes run --l1-c-grid ... --l1-jobs ...` accepts the same flags; it extracts once, fits the grid, saves every `C`, and runs causal validation only on the selected `C`. Single `--l1-c` behavior is unchanged.
 
 ## `hprobes validate`
 

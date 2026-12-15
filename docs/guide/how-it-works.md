@@ -148,6 +148,25 @@ reports a memory estimate before fitting. `validate` restores the model,
 uses the fitted neuron set, and updates the probe JSON; `hprobes run` remains
 the one-shot workflow.
 
+For a sweep over L1 regularization strengths, use the parallel C-grid
+(issue #84):
+
+```bash
+hprobes fit --features features/triviaqa_2k \
+  --l1-c-grid 0.1,0.5,1.0 --l1-jobs 4 --output results/triviaqa_2k
+```
+
+The preparation (feature matrix, variance pre-selection, split) happens once;
+each `C` is fitted in a worker process with `joblib` memmapping for the shared
+float32 matrix and one BLAS thread per worker. The same API is available in
+Python via `fit_on_features_grid()` / `fit_grid()` (and the response-row
+equivalents `fit_on_response_features_grid()` / `fit_from_responses_grid()`).
+`FitGridResult` behaves as a list of fitted probes and exposes `.summary`;
+`selected_probe` follows validation AUROC then balanced accuracy. Per-C files
+are named `<base>.C<value>.json/.safetensors` and the summary is
+`<base>.grid.json`. Diagnostics run after the parallel fits to avoid nested
+parallelism.
+
 ## Consistency Filtering
 
 When `n_consistency > 1`, the probe draws `n` samples from the restricted letter distribution (softmax over A–J logits) before committing to a prediction. If the draws disagree, the sample is skipped entirely.
