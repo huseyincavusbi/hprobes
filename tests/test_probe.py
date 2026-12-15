@@ -1119,6 +1119,8 @@ class TestResponseRefitEquivalence:
         a, b, art = self._pair()
         assert art.meta["mode"] == "dual-span"
         assert art.meta["n_answer_rows"] == len(art.rows) // 2
+        assert art.samples[0]["question"] == "Describe 0."
+        assert art.samples[0]["answer_tokens"] == ["X"]
         assert a.h_neurons_ == b.h_neurons_
         assert a.accuracy_ == pytest.approx(b.accuracy_)
         np.testing.assert_array_equal(a._top_k_idx, b._top_k_idx)
@@ -1143,6 +1145,37 @@ class TestResponseRefitEquivalence:
         assert c.h_neurons_ == a.h_neurons_
         assert c.accuracy_ == pytest.approx(a.accuracy_)
         np.testing.assert_allclose(c._clf.coef_, a._clf.coef_)
+
+    def test_fresh_probe_response_refit_matches(self):
+        a, _, art = self._pair()
+        c = HProbes(None, None, l1_C=10)
+        c.fit_on_response_features(art)
+        assert c.h_neurons_ == a.h_neurons_
+        assert c.accuracy_ == pytest.approx(a.accuracy_)
+        if a._clf is not None:
+            np.testing.assert_allclose(c._clf.coef_, a._clf.coef_)
+        assert c._predictions_ == a._predictions_
+
+    def test_save_load_preserves_response_validation_context(self, tmp_path):
+        a, _, _ = self._pair()
+        a._open_answer = "answer"
+        a._answer_key = "answer"
+        a._use_chat_template = True
+        a.readout_max_new_tokens = 32
+        a._causal_max_new_tokens = 40
+        base = str(tmp_path / "probe")
+        a.save(base)
+        loaded = HProbes.load(base, MODEL, TOK)
+        assert loaded._val_response_samples
+        assert len(loaded._val_response_samples) == len(a._val_response_samples) == 10
+        assert loaded._val_prompts == a._val_prompts
+        assert len(loaded._val_samples) == len(loaded._val_prompts)
+        assert loaded._open_answer == "answer"
+        assert loaded._answer_key == "answer"
+        assert loaded._use_chat_template is True
+        assert loaded.readout_max_new_tokens == 32
+        assert loaded._causal_max_new_tokens == 40
+        assert loaded._val_response_samples[0]["question"] == "Describe 0."
 
 
 class TestFitMoERecordIsolation:

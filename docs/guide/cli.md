@@ -1,6 +1,6 @@
 # CLI Reference
 
-hprobes provides six CLI subcommands: `run`, `moe`, `responses`, `transfer`, `compare`, and `edit`.
+hprobes provides nine CLI subcommands: `run`, `extract`, `fit`, `validate`, `moe`, `responses`, `transfer`, `compare`, and `edit`.
 
 ```bash
 hprobes --help
@@ -95,6 +95,51 @@ separately by the response pipeline). Disable with `--no-predictions`.
 Causal validation follows the same readout: with `generate`/`both`, each alpha's accuracy is
 measured on generated answers, and unparseable generations count as **incorrect** so the
 denominator stays fixed across alphas.
+
+## `hprobes extract`
+
+GPU stage: generate responses (open-ended) or run the live extraction path (`--mcq`), then save cached CETT rows for a later CPU fit.
+
+```bash
+hprobes extract \
+  --model google/gemma-3-27b-it \
+  --data triviaqa_train.parquet \
+  --samples 2000 \
+  --batch-size 16 \
+  --chat-template \
+  --output features/triviaqa_2k
+```
+
+Writes `<output>.npz` (rows, labels, Welford stats) and `<output>.json` (prompts, ground truth, samples, metadata). Open-ended runs also write response sidecars (`<output>.faithful.responses.jsonl`, etc.).
+
+Key arguments: `--mcq` / `--format` for live-path extraction, `--consistency-samples`, `--max-new-tokens`, `--judge`, `--chat-template`, `--layer-stride`, `--batch-size`, `--gen-batch-size`, `--seed`, and model-loading options. Row metadata records the model, dataset, layer layout, answer key, chat-template flag, and generation budget.
+
+## `hprobes fit`
+
+CPU stage: fit and score a probe from cached rows. No model or GPU is loaded.
+
+```bash
+hprobes fit \
+  --features features/triviaqa_2k \
+  --l1-c 1.0 \
+  --stability --stability-n-jobs auto \
+  --output results/triviaqa_2k
+```
+
+Supports `--l1-c`, `--top-k`, `--validation-split`, `--seed`, `--solver`, `--l2`, `--stability`, `--stability-n-jobs`, `--correlation`, `--cluster`, and `--no-predictions`. Writes `<output>.json`, `<output>.safetensors`, and `<output>.predictions.jsonl`.
+
+## `hprobes validate`
+
+GPU stage: run causal validation for a fitted probe after the CPU fit.
+
+```bash
+hprobes validate \
+  --probe results/triviaqa_2k \
+  --model google/gemma-3-27b-it \
+  --causal-samples 100
+```
+
+Uses the validation samples and generation budget saved in the probe metadata. Supports `--alphas`, `--causal-samples`, `--causal-seeds`, `--random-baseline`, and `--max-new-tokens`. Updates `<probe>.json` with the `causal_validation` results.
 
 ## `hprobes moe`
 

@@ -919,3 +919,406 @@ class TestRunCommand:
             ["run", "--model", "m", "--data", "d.jsonl", "--chat-template"],
         )
         assert args["chat_template"] is True
+
+
+class TestStageCommands:
+    @staticmethod
+    def _parse(monkeypatch, attr, argv):
+        import sys
+
+        from hprobes import cli
+
+        captured = {}
+        monkeypatch.setattr(cli, attr, lambda args: captured.update(vars(args)))
+        monkeypatch.setattr(sys, "argv", ["hprobes"] + argv)
+        cli.main()
+        return captured
+
+    def test_extract_parses(self, monkeypatch):
+        args = self._parse(
+            monkeypatch,
+            "cmd_extract",
+            [
+                "extract",
+                "--model",
+                "m",
+                "--data",
+                "d.jsonl",
+                "--output",
+                "feat",
+                "--mcq",
+                "--batch-size",
+                "16",
+                "--gen-batch-size",
+                "8",
+                "--chat-template",
+                "--max-new-tokens",
+                "64",
+                "--consistency-samples",
+                "1",
+                "--judge",
+                "refusal",
+            ],
+        )
+        assert args["model"] == "m"
+        assert args["data"] == "d.jsonl"
+        assert args["output"] == "feat"
+        assert args["mcq"] is True
+        assert args["batch_size"] == 16
+        assert args["gen_batch_size"] == 8
+        assert args["chat_template"] is True
+        assert args["max_new_tokens_consistency"] == 64
+        assert args["consistency_samples"] == 1
+        assert args["judge"] == "refusal"
+
+    def test_fit_parses(self, monkeypatch):
+        args = self._parse(
+            monkeypatch,
+            "cmd_fit",
+            [
+                "fit",
+                "--features",
+                "f",
+                "--output",
+                "o",
+                "--l1-c",
+                "0.5",
+                "--top-k",
+                "500",
+                "--stability",
+                "--stability-n-jobs",
+                "auto",
+                "--correlation",
+                "--l2",
+            ],
+        )
+        assert args["features"] == "f"
+        assert args["output"] == "o"
+        assert args["l1_c"] == 0.5
+        assert args["top_k"] == 500
+        assert args["stability"] is True
+        assert args["stability_n_jobs"] == "auto"
+        assert args["correlation"] is True
+        assert args["check_l2"] is True
+
+    def test_validate_parses(self, monkeypatch):
+        args = self._parse(
+            monkeypatch,
+            "cmd_validate",
+            [
+                "validate",
+                "--probe",
+                "p",
+                "--model",
+                "m",
+                "--causal-samples",
+                "50",
+                "--causal-seeds",
+                "2",
+                "--random-baseline",
+                "--alphas",
+                "0,1",
+            ],
+        )
+        assert args["probe"] == "p"
+        assert args["model"] == "m"
+        assert args["causal_samples"] == 50
+        assert args["causal_seeds"] == 2
+        assert args["random_baseline"] is True
+        assert args["alphas"] == "0,1"
+
+    def test_cmd_fit_cpu_only_from_cached_rows(self, tmp_path, monkeypatch, capsys):
+        import argparse
+
+        import numpy as np
+
+        from hprobes import cli
+        from hprobes.rows import CETTRows, save_rows
+
+        def _fail(*args, **kwargs):
+            raise AssertionError("cmd_fit must not load a model")
+
+        monkeypatch.setattr(cli, "_load_model", _fail)
+
+        n = 40
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(2 * n, 8)).astype(np.float32)
+        labels = np.array([i % 2 for i in range(n)] + [0] * n)
+        per_sample = [{"is_correct": bool(i % 2 == 0)} for i in range(n)]
+        samples = [{"question": f"Q{i}", "answer": "A"} for i in range(n)]
+        rows = [i for i in range(n)] + [i for i in range(n)]
+        art = CETTRows(
+            rows=X,
+            labels=labels,
+            row_to_sample=rows,
+            prompts=[f"p{i}" for i in range(n)],
+            ground_truth=["A"] * n,
+            per_sample=per_sample,
+            samples=samples,
+            welford_n=2 * n,
+            welford_mean=X.mean(0),
+            welford_M2=X.var(0, ddof=1) * (2 * n - 1),
+            meta={
+                "layers": [0, 1],
+                "layer_dims": {"0": 4, "1": 4},
+                "n_features": 8,
+                "mode": "dual-span",
+                "n_answer_rows": n,
+                "model_name": "toy",
+                "dataset": "toy",
+                "n_samples": n,
+                "open_answer": "answer",
+                "answer_key": "answer",
+                "chat_template": False,
+                "max_new_tokens": 32,
+                "config": {"batch_size": 1, "max_tokens": 64, "layer_stride": 1, "seed": 42},
+            },
+        )
+        features = str(tmp_path / "features")
+        save_rows(art, features)
+        out = str(tmp_path / "probe")
+        args = argparse.Namespace(
+            features=features,
+            output=out,
+            l1_c=1.0,
+            top_k=0,
+            auto_safety=0.8,
+            validation_split=0.2,
+            seed=42,
+            solver="auto",
+            no_predictions=False,
+            check_l2=True,
+            stability=True,
+            stability_n_jobs=1,
+            correlation=True,
+            cluster=False,
+        )
+        cli.cmd_fit(args)
+        captured = capsys.readouterr().out
+        assert "Memory:" in captured
+        assert "est. fit peak" in captured
+        assert "GB" in captured
+        assert (tmp_path / "probe.json").exists()
+        assert (tmp_path / "probe.safetensors").exists()
+        doc = json.loads((tmp_path / "probe.json").read_text())
+        assert doc["config"]["open_answer"] == "answer"
+        assert doc["config"]["answer_key"] == "answer"
+        assert doc["config"]["use_chat_template"] is False
+        assert doc["config"]["readout_max_new_tokens"] == 32
+        assert len(doc["val_response_samples"]) == n
+        assert len(doc["val_samples"]) < n
+        assert "l2_check" in doc
+        assert "stability" in doc
+        assert "correlation" in doc
+
+    def test_cmd_fit_rejects_incompatible_metadata(self, tmp_path, monkeypatch):
+        import argparse
+
+        import numpy as np
+
+        from hprobes import cli
+        from hprobes.rows import CETTRows, save_rows
+
+        def _fail(*args, **kwargs):
+            raise AssertionError("cmd_fit must validate metadata before loading a model")
+
+        monkeypatch.setattr(cli, "_load_model", _fail)
+        n = 4
+        X = np.zeros((2 * n, 8), dtype=np.float32)
+        art = CETTRows(
+            rows=X,
+            labels=np.array([0, 1] * n),
+            row_to_sample=list(range(n)) * 2,
+            prompts=[f"p{i}" for i in range(n)],
+            ground_truth=["A"] * n,
+            per_sample=[{"is_correct": bool(i % 2)} for i in range(n)],
+            samples=[{"question": f"Q{i}", "answer": "A"} for i in range(n)],
+            welford_n=2 * n,
+            welford_mean=X.mean(0),
+            welford_M2=X.var(0, ddof=1) * (2 * n - 1),
+            meta={
+                "mode": "dual-span",
+                "layers": [0, 1],
+                "layer_dims": {"0": 4, "1": 4},
+                "n_features": 7,  # mismatches row width 8
+                "n_answer_rows": n,
+                "config": {},
+            },
+        )
+        features = str(tmp_path / "features")
+        save_rows(art, features)
+        args = argparse.Namespace(
+            features=features,
+            output=str(tmp_path / "probe"),
+            l1_c=1.0,
+            top_k=0,
+            auto_safety=0.8,
+            validation_split=0.2,
+            seed=42,
+            solver="auto",
+            no_predictions=False,
+            check_l2=False,
+            stability=False,
+            stability_n_jobs=None,
+            correlation=False,
+            cluster=False,
+        )
+        with pytest.raises(ValueError, match="n_features"):
+            cli.cmd_fit(args)
+
+    def test_cmd_extract_saves_rows(self, tmp_path, monkeypatch):
+        import argparse
+
+        import numpy as np
+
+        import hprobes
+        from hprobes import cli
+        from hprobes.rows import CETTRows
+
+        class FakeProbe:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def extract_features_from_responses(self, samples, **kwargs):
+                n = len(samples)
+                X = np.zeros((2 * n, 4), dtype=np.float32)
+                return CETTRows(
+                    rows=X,
+                    labels=np.zeros(2 * n, dtype=int),
+                    row_to_sample=list(range(n)) * 2,
+                    prompts=[s["question"] for s in samples],
+                    ground_truth=["correct"] * n,
+                    per_sample=[{"is_correct": True}] * n,
+                    samples=[
+                        {"question": s["question"], "answer": s["answer"], **s} for s in samples
+                    ],
+                    welford_n=2 * n,
+                    welford_mean=X.mean(0),
+                    welford_M2=X.var(0, ddof=1) * (2 * n - 1),
+                    meta={
+                        "mode": "dual-span",
+                        "n_answer_rows": n,
+                        "layers": [0],
+                        "layer_dims": {"0": 4},
+                        "n_features": 4,
+                        "config": {"batch_size": 1, "max_tokens": 64},
+                    },
+                )
+
+        monkeypatch.setattr(hprobes, "HProbes", FakeProbe)
+        monkeypatch.setattr(cli, "_load_model", lambda args: (object(), object()))
+        fixed = [
+            {"question": f"Q{i}", "answer": "A", "_response": "A", "_judge": "true"}
+            for i in range(4)
+        ]
+        monkeypatch.setattr(cli, "_filter_consistent", lambda *a, **k: fixed)
+        out = str(tmp_path / "features")
+        args = argparse.Namespace(
+            model="toy",
+            data=str(tmp_path / "data.jsonl"),
+            samples=4,
+            mcq=False,
+            format="auto",
+            nudge=None,
+            output=out,
+            device="cpu",
+            dtype="float32",
+            attn_implementation="auto",
+            trust_remote_code=False,
+            batch_size=1,
+            gen_batch_size=1,
+            seed=42,
+            layer_stride=1,
+            max_tokens=64,
+            consistency_samples=1,
+            max_new_tokens_consistency=32,
+            judge="rule",
+            chat_template=True,
+            readout="both",
+        )
+        (tmp_path / "data.jsonl").write_text(
+            "\n".join(json.dumps({"question": f"Q{i}", "answer": "A"}) for i in range(4))
+        )
+        cli.cmd_extract(args)
+        assert (tmp_path / "features.npz").exists()
+        assert (tmp_path / "features.json").exists()
+        doc = json.loads((tmp_path / "features.json").read_text())
+        assert doc["meta"]["model_name"] == "toy"
+        assert doc["meta"]["open_answer"] == "answer"
+        assert doc["meta"]["chat_template"] is True
+        assert doc["meta"]["max_new_tokens"] == 32
+        assert doc["meta"]["causal_max_new_tokens"] == 32
+        assert doc["meta"]["config"]["seed"] == 42
+
+    def test_cmd_validate_updates_probe_json(self, tmp_path, monkeypatch):
+        import argparse
+
+        import hprobes
+        from hprobes import cli
+
+        probe_base = tmp_path / "probe"
+        probe_base.with_suffix(".json").write_text(
+            json.dumps({"config": {"h_neurons": [[0, 0]]}, "fit": {"n_h_neurons": 1}})
+        )
+
+        class FakeProbe:
+            h_neurons_ = [(0, 0)]
+            n_neurons_ = 1
+            seed = 42
+            _layers = [0]
+            _layer_dims = {0: 16}
+            _val_response_samples = [{"question": f"Q{i}", "answer": "A"} for i in range(10)]
+            _open_answer = "answer"
+            _answer_key = "answer"
+            _use_chat_template = False
+            readout_max_new_tokens = 16
+            readout = "both"
+            _val_prompts = []
+            _val_gt = []
+
+        class FakeHProbes:
+            @staticmethod
+            def load(path, model, tokenizer):
+                return FakeProbe()
+
+        monkeypatch.setattr(hprobes, "HProbes", FakeHProbes)
+        monkeypatch.setattr(cli, "_load_model", lambda args: (object(), object()))
+        seen = {}
+
+        def fake_causal(
+            model,
+            tokenizer,
+            neurons,
+            layers,
+            subset,
+            open_answer,
+            answer_key,
+            max_new_tokens,
+            alphas,
+            use_chat_template=False,
+        ):
+            seen["neurons"] = neurons
+            seen["subset_n"] = len(subset)
+            return {a: 0.5 for a in alphas}, {a: [True, False, True, False] for a in alphas}
+
+        monkeypatch.setattr(cli, "_causal_validation_run", fake_causal)
+        args = argparse.Namespace(
+            probe=str(probe_base),
+            model="m",
+            device="cpu",
+            dtype="float32",
+            attn_implementation="auto",
+            trust_remote_code=False,
+            alphas=None,
+            causal_samples=4,
+            causal_seeds=1,
+            random_baseline=False,
+            max_new_tokens=None,
+        )
+        cli.cmd_validate(args)
+        doc = json.loads(probe_base.with_suffix(".json").read_text())
+        cv = doc["causal_validation"]
+        assert cv["n_samples"] == 4
+        assert cv["h_neurons"]["0.0"]["mean"] == 0.5
+        assert seen["neurons"] == [(0, 0)]
+        assert seen["subset_n"] == 4

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
@@ -132,6 +133,71 @@ def rows_key(model_fp: str, samples: List[Dict[str, Any]], config: Dict[str, Any
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def validate_fit_metadata(artifact: CETTRows) -> None:
+    """Reject artifacts whose recorded layout cannot be used for fitting.
+
+    The rows, labels and sample metadata are already checked by
+    :meth:`CETTRows.validate`; this additionally guards the extraction
+    metadata needed to reconstruct the feature layout and dual-span split
+    without a model.
+    """
+    meta = artifact.meta
+    required = ("mode", "layers", "layer_dims", "n_features")
+    missing = [key for key in required if key not in meta]
+    if missing:
+        raise ValueError(
+            f"artifact metadata missing {', '.join(missing)}; re-extract rows with this version"
+        )
+
+    mode = meta["mode"]
+    if mode not in ("live", "dual-span"):
+        raise ValueError(f"unsupported artifact mode: {mode!r}")
+
+    layers_raw = meta["layers"]
+    dims_raw = meta["layer_dims"]
+    if not isinstance(layers_raw, (list, tuple)) or not isinstance(dims_raw, dict):
+        raise ValueError("artifact metadata has malformed layers/layer_dims")
+    try:
+        layers = [int(layer) for layer in layers_raw]
+        layer_dims = {int(layer): int(dim) for layer, dim in dims_raw.items()}
+    except (TypeError, ValueError) as exc:
+        raise ValueError("artifact metadata has non-integer layers/layer_dims") from exc
+    if not layers or len(set(layers)) != len(layers):
+        raise ValueError("artifact metadata has empty or duplicate layers")
+    if set(layers) != set(layer_dims):
+        raise ValueError("artifact metadata layers and layer_dims disagree")
+    if any(dim <= 0 for dim in layer_dims.values()):
+        raise ValueError("artifact metadata has non-positive layer dimensions")
+
+    try:
+        n_features = int(meta["n_features"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("artifact metadata has non-integer n_features") from exc
+    if n_features != artifact.rows.shape[1]:
+        raise ValueError(
+            f"artifact metadata n_features={n_features} disagrees with row width "
+            f"{artifact.rows.shape[1]}"
+        )
+    if n_features != sum(layer_dims.values()):
+        raise ValueError("artifact metadata n_features disagrees with layer_dims sum")
+
+    if mode == "dual-span":
+        if "n_answer_rows" not in meta:
+            raise ValueError("dual-span artifact metadata missing n_answer_rows")
+        try:
+            n_answer_rows = int(meta["n_answer_rows"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("artifact metadata has non-integer n_answer_rows") from exc
+        if n_answer_rows <= 0 or artifact.rows.shape[0] != 2 * n_answer_rows:
+            raise ValueError(
+                "dual-span artifact must have exactly two rows per sample "
+                f"(n_answer_rows={n_answer_rows}, rows={artifact.rows.shape[0]})"
+            )
+
+    if not isinstance(meta.get("config", {}), dict):
+        raise ValueError("artifact metadata config must be a mapping")
+
+
 def save_rows(artifact: CETTRows, base_path: str) -> List[str]:
     """Persist an artifact as ``<base>.npz`` (arrays) + ``<base>.json`` (rest).
 
@@ -172,20 +238,33 @@ def load_rows(base_path: str) -> CETTRows:
     from pathlib import Path  # noqa: PLC0415
 
     base = Path(base_path)
-    data = np.load(base.with_suffix(".npz"))
-    doc = json.loads(base.with_suffix(".json").read_text())
-    artifact = CETTRows(
-        rows=np.asarray(data["rows"]),
-        labels=np.asarray(data["labels"]),
-        row_to_sample=[int(i) for i in data["row_to_sample"]],
-        prompts=list(doc["prompts"]),
-        ground_truth=list(doc["ground_truth"]),
-        per_sample=list(doc["per_sample"]),
-        samples=list(doc["samples"]),
-        welford_n=int(doc["welford_n"]),
-        welford_mean=np.asarray(data["welford_mean"]),
-        welford_M2=np.asarray(data["welford_M2"]),
-        meta=dict(doc["meta"]),
-    )
+    npz_path = base.with_suffix(".npz")
+    json_path = base.with_suffix(".json")
+    missing = [str(path) for path in (npz_path, json_path) if not path.exists()]
+    if missing:
+        raise FileNotFoundError(f"cached rows incomplete at {base}: missing {', '.join(missing)}")
+    try:
+        with np.load(npz_path) as data:
+            rows = np.asarray(data["rows"])
+            labels = np.asarray(data["labels"])
+            row_to_sample = [int(i) for i in data["row_to_sample"]]
+            welford_mean = np.asarray(data["welford_mean"])
+            welford_M2 = np.asarray(data["welford_M2"])
+        doc = json.loads(json_path.read_text())
+        artifact = CETTRows(
+            rows=rows,
+            labels=labels,
+            row_to_sample=row_to_sample,
+            prompts=list(doc["prompts"]),
+            ground_truth=list(doc["ground_truth"]),
+            per_sample=list(doc["per_sample"]),
+            samples=list(doc["samples"]),
+            welford_n=int(doc["welford_n"]),
+            welford_mean=welford_mean,
+            welford_M2=welford_M2,
+            meta=dict(doc["meta"]),
+        )
+    except (KeyError, ValueError, OSError, EOFError, zipfile.BadZipFile) as exc:
+        raise ValueError(f"corrupt or incomplete cached rows at {base}: {exc}") from exc
     artifact.validate()
     return artifact

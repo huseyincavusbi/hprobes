@@ -30,7 +30,7 @@ from .cett import (
     scale_h_neurons,
     scale_h_neurons_batch,
 )
-from .rows import CETTRows, fingerprint_model
+from .rows import CETTRows, fingerprint_model, validate_fit_metadata
 
 _NOT_FITTED_MSG = "Call fit() before using this method."
 _MCQ_LETTERS = list("ABCDEFGHIJ")
@@ -749,10 +749,15 @@ class HProbes:
         self._clf: Optional[LogisticRegression] = None
         self._letter_ids: Dict[str, int] = {}
         self._answer_cue: str = ""
+        self._open_answer: Optional[str] = None
+        self._answer_key: str = "answer"
+        self._use_chat_template: bool = False
+        self._causal_max_new_tokens: Optional[int] = None
 
         # Validation split cache
         self._val_prompts: List[str] = []
         self._val_gt: List[str] = []
+        self._val_response_samples: List[Dict] = []
         self._X_val: Optional[np.ndarray] = None
 
         if self.batch_size > 1:
@@ -960,6 +965,7 @@ class HProbes:
         artifact.validate()
         if artifact.meta.get("mode", "live") != "live":
             raise ValueError("fit_on_features requires live-path rows")
+        validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
         valid_prompts = artifact.prompts
         valid_gt = artifact.ground_truth
@@ -1037,6 +1043,13 @@ class HProbes:
         self._val_gt = [valid_gt[i] for i in val_s]
         self._val_samples = [valid_samples[i] for i in val_s]
         self._options_key = options_key
+        self._open_answer = artifact.meta.get("open_answer")
+        self._answer_key = artifact.meta.get("answer_key", self._answer_key)
+        self._use_chat_template = bool(artifact.meta.get("chat_template", self._use_chat_template))
+        if artifact.meta.get("max_new_tokens") is not None:
+            self.readout_max_new_tokens = int(artifact.meta["max_new_tokens"])
+        if artifact.meta.get("causal_max_new_tokens") is not None:
+            self._causal_max_new_tokens = int(artifact.meta["causal_max_new_tokens"])
 
         # --- Phase 2: Cluster-based feature selection (optional) ---
         if self.cluster:
@@ -1240,12 +1253,18 @@ class HProbes:
 
         cett_ans, cett_other, labels_ans, labels_other = [], [], [], []
         valid_prompts, valid_gt = [], []
-        per_sample, skipped = [], 0
+        per_sample, valid_samples, skipped = [], [], 0
 
-        def _record_features(full_text, is_correct, vec_ans, vec_other):
+        def _record_features(full_text, is_correct, vec_ans, vec_other, raw_sample):
             valid_prompts.append(full_text)
             valid_gt.append("correct" if is_correct else "incorrect")
             per_sample.append({"is_correct": is_correct})
+            # Keep the original sample fields for causal validation in the
+            # split extract -> fit -> validate workflow. Drop the per-run
+            # response/judge lists to avoid bloating the cached artifact.
+            valid_samples.append(
+                {k: v for k, v in raw_sample.items() if k not in ("_responses", "_judges")}
+            )
 
             ans = np.nan_to_num(vec_ans.numpy().astype(np.float32))
             cett_ans.append(ans)
@@ -1262,7 +1281,7 @@ class HProbes:
             orig_padding_side = self.tokenizer.padding_side
             self.tokenizer.padding_side = "right"
 
-        pending = []  # (full_text, (span_start, span_end), is_correct)
+        pending = []  # (full_text, (span_start, span_end), is_correct, raw_sample)
 
         for sample in tqdm(samples, desc="CETT extraction (responses)"):
             raw_label = sample.get(label_key)
@@ -1321,7 +1340,7 @@ class HProbes:
                 skipped += 1
                 continue
 
-            pending.append((full_text, (span_start, span_end), is_correct))
+            pending.append((full_text, (span_start, span_end), is_correct, sample))
 
             if self.batch_size > 1 and len(pending) >= self.batch_size:
                 batch = pending
@@ -1343,8 +1362,8 @@ class HProbes:
                     logging.warning(f"Error: {e}")
                     skipped += len(batch)
                     continue
-                for i, (full_text, _span, is_correct) in enumerate(batch):
-                    _record_features(full_text, is_correct, vec_ans_m[i], vec_oth_m[i])
+                for i, (full_text, _span, is_correct, raw_sample) in enumerate(batch):
+                    _record_features(full_text, is_correct, vec_ans_m[i], vec_oth_m[i], raw_sample)
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
@@ -1369,12 +1388,14 @@ class HProbes:
                     logging.warning(f"Error: {e}")
                     skipped += len(pending)
                 else:
-                    for i, (full_text, _span, is_correct) in enumerate(pending):
-                        _record_features(full_text, is_correct, vec_ans_m[i], vec_oth_m[i])
+                    for i, (full_text, _span, is_correct, raw_sample) in enumerate(pending):
+                        _record_features(
+                            full_text, is_correct, vec_ans_m[i], vec_oth_m[i], raw_sample
+                        )
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
         else:
-            for full_text, span, is_correct in pending:
+            for full_text, span, is_correct, raw_sample in pending:
                 span_start, span_end = span
                 try:
                     vec_ans, vec_other = forward_cett_dual_span(
@@ -1390,7 +1411,7 @@ class HProbes:
                     logging.warning(f"Error: {e}")
                     skipped += 1
                     continue
-                _record_features(full_text, is_correct, vec_ans, vec_other)
+                _record_features(full_text, is_correct, vec_ans, vec_other, raw_sample)
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
@@ -1412,8 +1433,8 @@ class HProbes:
             ground_truth=list(valid_gt),
             per_sample=list(per_sample),
             samples=[
-                {"prompt": p, "label": g, **s}
-                for p, g, s in zip(valid_prompts, valid_gt, per_sample)
+                {**sample, "prompt": p, "label": g, **ps}
+                for p, g, ps, sample in zip(valid_prompts, valid_gt, per_sample, valid_samples)
             ],
             welford_n=int(self._welford_n),
             welford_mean=np.array(self._welford_mean),
@@ -1452,10 +1473,12 @@ class HProbes:
         artifact.validate()
         if artifact.meta.get("mode") != "dual-span":
             raise ValueError("fit_on_response_features requires dual-span rows")
+        validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
         valid_prompts = artifact.prompts
         valid_gt = artifact.ground_truth
         per_sample = artifact.per_sample
+        valid_samples = artifact.samples
         row_to_sample = artifact.row_to_sample
 
         override = self.top_k if top_k is None else top_k
@@ -1492,7 +1515,7 @@ class HProbes:
             resolved_top_k = min(resolved, self._n_features) if resolved > 0 else self._n_features
 
         # Variance pre-selection
-        feature_var = self._welford_M2 / max(self._welford_n - 1, 1)
+        feature_var = artifact.variance()
         self._top_k_idx = np.argsort(feature_var)[-resolved_top_k:]
 
         X = artifact.rows[:, self._top_k_idx]
@@ -1518,6 +1541,22 @@ class HProbes:
         self._X_val, self._y_val = X_val, y_val
         self._val_prompts = [valid_prompts[i] for i in val_s]
         self._val_gt = [valid_gt[i] for i in val_s]
+        self._val_samples = [valid_samples[i] for i in val_s]
+        # Open-ended causal validation samples from all consistent samples
+        # (matching the monolithic `hprobes run` workflow), not just the
+        # 80/20 fit/score validation split.
+        self._val_response_samples = [
+            {k: v for k, v in s.items() if k not in ("_responses", "_judges")}
+            for s in valid_samples
+        ]
+        self._open_answer = artifact.meta.get("open_answer")
+        self._answer_key = artifact.meta.get("answer_key", self._answer_key)
+        self._use_chat_template = bool(artifact.meta.get("chat_template", self._use_chat_template))
+        if artifact.meta.get("max_new_tokens") is not None:
+            self.readout_max_new_tokens = int(artifact.meta["max_new_tokens"])
+        if artifact.meta.get("causal_max_new_tokens") is not None:
+            self._causal_max_new_tokens = int(artifact.meta["causal_max_new_tokens"])
+        self._options_key = artifact.meta.get("options_key", self._options_key)
         # Evaluation protocol: answer-token rows only (strip non-answer controls)
         ans_count = int(artifact.meta["n_answer_rows"])
         self._val_is_answer = np.array([idx < ans_count for idx in val_rows])
@@ -2542,6 +2581,12 @@ class HProbes:
             out["correlation"] = self._correlation_results_
         if self._cluster_info_ is not None:
             out["cluster"] = self._cluster_info_
+        if self._val_samples:
+            out["val_samples"] = self._val_samples
+            out["val_prompts"] = self._val_prompts
+            out["val_gt"] = self._val_gt
+        if self._val_response_samples:
+            out["val_response_samples"] = self._val_response_samples
 
         out["config"] = {
             "h_neurons": self.h_neurons_,
@@ -2563,6 +2608,12 @@ class HProbes:
             "solver": self.solver,
             "solver_used": self.solver_,
             "clf_classes": self._clf.classes_.tolist() if hasattr(self._clf, "classes_") else [],
+            "open_answer": self._open_answer,
+            "answer_key": self._answer_key,
+            "use_chat_template": self._use_chat_template,
+            "readout_max_new_tokens": self.readout_max_new_tokens,
+            "causal_max_new_tokens": self._causal_max_new_tokens,
+            "options_key": self._options_key,
         }
 
         if self.save_predictions and self._predictions_:
@@ -2704,6 +2755,20 @@ class HProbes:
         total = probe._n_features if probe._n_features > 0 else 1
         probe.neuron_ratio_ = (probe.n_neurons_ / total) * 1000
         probe._letter_ids = probe._get_letter_ids()
+        probe._open_answer = config.get("open_answer")
+        probe._answer_key = config.get("answer_key", probe._answer_key)
+        probe._use_chat_template = bool(config.get("use_chat_template", False))
+        probe._options_key = config.get("options_key", probe._options_key)
+        probe.readout = config.get("readout", probe.readout)
+        probe.readout_max_new_tokens = int(
+            config.get("readout_max_new_tokens", probe.readout_max_new_tokens)
+        )
+        if config.get("causal_max_new_tokens") is not None:
+            probe._causal_max_new_tokens = int(config["causal_max_new_tokens"])
+        probe._val_samples = list(metadata.get("val_samples", []))
+        probe._val_prompts = list(metadata.get("val_prompts", []))
+        probe._val_gt = list(metadata.get("val_gt", []))
+        probe._val_response_samples = list(metadata.get("val_response_samples", []))
         probe.is_fitted_ = True
 
         return probe
