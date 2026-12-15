@@ -1324,6 +1324,75 @@ class TestSolverFallback:
         assert p.is_fitted_
         assert p.solver_ == "saga"
 
+    def test_stability_uses_effective_saga_solver(self):
+        from test_grid import _artifact
+
+        p = HProbes(
+            None,
+            None,
+            l1_C=1.0,
+            solver="saga",
+            stability=True,
+            stability_n_jobs=1,
+        )
+        p.fit_on_features(_artifact("live"), options_key="options")
+        assert p.solver_ == "saga"
+        assert p.n_neurons_ > 0
+        stab = p._stability_results_
+        assert stab["solver"] == "saga"
+        assert stab["solver_used"] == "saga"
+        assert stab["solvers_used_per_run"] == ["saga"] * 5
+
+    def test_stability_propagates_requested_solver(self, monkeypatch):
+        import hprobes.probe as probe_mod
+        from hprobes.probe import _run_stability_check
+
+        seen = []
+
+        class FakeLR:
+            def __init__(self, solver=None, **kw):
+                self.solver = solver
+
+            def fit(self, X, y):
+                seen.append(self.solver)
+                self.coef_ = np.array([[1.0, -0.5, 0.0, 0.25]])
+
+        monkeypatch.setattr(probe_mod, "LogisticRegression", FakeLR)
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(20, 4)).astype(np.float32)
+        y = (np.arange(20) % 2).astype(int)
+        out = _run_stability_check(X, y, 1.0, n_runs=2, base_seed=0, solver="saga", n_jobs=1)
+        assert seen == ["saga", "saga"]
+        assert out["solver"] == "saga"
+        assert out["solver_used"] == "saga"
+        assert out["solvers_used_per_run"] == ["saga", "saga"]
+
+    def test_stability_falls_back_on_liblinear_overflow(self, monkeypatch):
+        import hprobes.probe as probe_mod
+        from hprobes.probe import _run_stability_check
+
+        calls = []
+
+        class FlakyLR:
+            def __init__(self, solver=None, **kw):
+                self.solver = solver
+
+            def fit(self, X, y):
+                calls.append(self.solver)
+                if self.solver == "liblinear":
+                    raise OverflowError("value too large to convert to int")
+                self.coef_ = np.array([[0.5, -0.2, 0.0, 0.0]])
+
+        monkeypatch.setattr(probe_mod, "LogisticRegression", FlakyLR)
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(20, 4)).astype(np.float32)
+        y = (np.arange(20) % 2).astype(int)
+        out = _run_stability_check(X, y, 1.0, n_runs=2, base_seed=0, solver="liblinear", n_jobs=1)
+        assert calls == ["liblinear", "saga", "liblinear", "saga"]
+        assert out["solver"] == "liblinear"
+        assert out["solver_used"] == "saga"
+        assert out["solvers_used_per_run"] == ["saga", "saga"]
+
     def test_auto_resolves_over_ceiling_with_monkeypatched_units(self, monkeypatch):
         import hprobes.probe as probe_mod
         from hprobes.probe import _LIBLINEAR_INT32_CEILING
