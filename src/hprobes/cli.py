@@ -247,6 +247,29 @@ def _print_score(results):
     print(f"  Balanced acc:    {_fmt(results['balanced_accuracy'])}")
 
 
+def _print_grid_summary(summary: dict) -> None:
+    """Print the per-C metrics table for a fitted C-grid."""
+
+    def _fmt(value):
+        return f"{value:.3f}" if value is not None else "n/a"
+
+    print("\n  C-grid summary (selection: validation AUROC, then balanced accuracy):")
+    for record in summary["results"]:
+        marker = "  ← selected" if record.get("selected") else ""
+        print(
+            f"    C={record['C']}: AUROC={_fmt(record['auroc'])}  "
+            f"BalAcc={_fmt(record['balanced_accuracy'])}  "
+            f"H-Neurons={record['n_h_neurons']}  time={record['fit_time_s']:.1f}s{marker}"
+        )
+
+
+def _save_grid_summary(base_path: str, summary: dict) -> Path:
+    path = Path(f"{base_path}.grid.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(summary, indent=2, default=_json_default))
+    return path
+
+
 def _extract_answer_letter(text: str, options: dict) -> str | None:
     """Extract the answer letter (A/B/C/D...) from generated text."""
     import re
@@ -748,6 +771,9 @@ def cmd_run(args: argparse.Namespace) -> None:
     print(sep)
 
     samples = load_samples(args.data, args.samples)
+    grid = getattr(args, "l1_c_grid", None)
+    l1_jobs = getattr(args, "l1_jobs", 1)
+    grid_result = None
 
     if args.mcq:
         # ── MCQ mode (opt-in) ──────────────────────────────────────────────
@@ -766,7 +792,6 @@ def cmd_run(args: argparse.Namespace) -> None:
         tokenizer, model = _load_model(args)
         print(" done")
 
-        print(f"  Fitting (l1_C={args.l1_c})...", end="", flush=True)
         probe = HProbes(
             model,
             tokenizer,
@@ -783,17 +808,39 @@ def cmd_run(args: argparse.Namespace) -> None:
             readout_max_new_tokens=args.max_new_tokens_consistency or 16,
             solver=getattr(args, "solver", "auto"),
         )
-        probe.fit(samples, options_key=options_key, answer_key=answer_key)
-        probe.model_id = args.model
-        probe.dataset_name = Path(args.data).name
-        probe.n_samples_used = len(samples)
-        print(" done")
+        if grid:
+            print(f"  Fitting C-grid {grid} (l1_jobs={l1_jobs})...", flush=True)
+            grid_result = probe.fit_grid(
+                samples,
+                l1_c_values=grid,
+                n_jobs=l1_jobs,
+                options_key=options_key,
+                answer_key=answer_key,
+            )
+            for fitted_probe in grid_result:
+                fitted_probe.model_id = args.model
+                fitted_probe.dataset_name = Path(args.data).name
+                fitted_probe.n_samples_used = len(samples)
+            probe = grid_result.selected_probe
+            print(f"  Selected C={probe.l1_C}")
+        else:
+            print(f"  Fitting (l1_C={args.l1_c})...", end="", flush=True)
+            probe.fit(samples, options_key=options_key, answer_key=answer_key)
+            probe.model_id = args.model
+            probe.dataset_name = Path(args.data).name
+            probe.n_samples_used = len(samples)
+            print(" done")
         print(f"  H-Neurons:   {probe.n_neurons_}  ({probe.neuron_ratio_:.3f}‰ of all features)")
         print(f"  Accuracy:    {probe.accuracy_:.3f}")
         print(f"  Layers:      {dict(sorted(probe.layer_distribution_.items()))}")
+        if grid_result is not None:
+            _print_grid_summary(grid_result.summary)
 
         print("\n  Scoring...")
-        _print_score(probe.score())
+        if grid_result is not None:
+            _print_score(probe.score_results_)
+        else:
+            _print_score(probe.score())
 
         alphas = [float(a) for a in args.alphas.split(",")] if args.alphas else None
         print("\n  Causal validation (alpha → accuracy):")
@@ -859,7 +906,6 @@ def cmd_run(args: argparse.Namespace) -> None:
             tee.close()
             return
 
-        print(f"  Fitting (l1_C={args.l1_c})...", end="", flush=True)
         probe = HProbes(
             model,
             tokenizer,
@@ -880,23 +926,55 @@ def cmd_run(args: argparse.Namespace) -> None:
             cluster=getattr(args, "cluster", False),
             solver=getattr(args, "solver", "auto"),
         )
-        probe.fit_from_responses(
-            samples,
-            question_key="question",
-            response_key="_response",
-            label_key="_judge",
-            answer_tokens_key="__none__",
-        )
-        probe.model_id = args.model
-        probe.dataset_name = Path(args.data).name
-        probe.n_samples_used = len(samples)
-        print(" done")
+        if grid:
+            print(f"  Fitting C-grid {grid} (l1_jobs={l1_jobs})...", flush=True)
+            grid_result = probe.fit_from_responses_grid(
+                samples,
+                l1_c_values=grid,
+                n_jobs=l1_jobs,
+                question_key="question",
+                response_key="_response",
+                label_key="_judge",
+                answer_tokens_key="__none__",
+            )
+            for fitted_probe in grid_result:
+                fitted_probe.model_id = args.model
+                fitted_probe.dataset_name = Path(args.data).name
+                fitted_probe.n_samples_used = len(samples)
+                fitted_probe._open_answer = open_answer
+                fitted_probe._answer_key = answer_key
+                fitted_probe._use_chat_template = bool(getattr(args, "chat_template", False))
+                fitted_probe._causal_max_new_tokens = args.max_new_tokens_consistency or 40
+            probe = grid_result.selected_probe
+            print(f"  Selected C={probe.l1_C}")
+        else:
+            print(f"  Fitting (l1_C={args.l1_c})...", end="", flush=True)
+            probe.fit_from_responses(
+                samples,
+                question_key="question",
+                response_key="_response",
+                label_key="_judge",
+                answer_tokens_key="__none__",
+            )
+            probe.model_id = args.model
+            probe.dataset_name = Path(args.data).name
+            probe.n_samples_used = len(samples)
+            probe._open_answer = open_answer
+            probe._answer_key = answer_key
+            probe._use_chat_template = bool(getattr(args, "chat_template", False))
+            probe._causal_max_new_tokens = args.max_new_tokens_consistency or 40
+            print(" done")
         print(f"  H-Neurons:   {probe.n_neurons_}  ({probe.neuron_ratio_:.3f}‰ of all features)")
         print(f"  Accuracy:    {probe.accuracy_:.3f}")
         print(f"  Layers:      {dict(sorted(probe.layer_distribution_.items()))}")
+        if grid_result is not None:
+            _print_grid_summary(grid_result.summary)
 
         print("\n  Scoring...")
-        _print_score(probe.score())
+        if grid_result is not None:
+            _print_score(probe.score_results_)
+        else:
+            _print_score(probe.score())
 
         if not probe.h_neurons_:
             print("\n  Causal validation: no H-Neurons found")
@@ -1000,14 +1078,421 @@ def cmd_run(args: argparse.Namespace) -> None:
 
             probe.cv_results_ = causal_info
 
-    saved = probe.save(out_path)
-    print(f"\n  Saved → {saved}  +  {Path(out_path).with_suffix('.pkl').name}")
+    if grid_result is not None:
+        for fitted_probe, record in zip(grid_result, grid_result.summary["results"]):
+            saved = fitted_probe.save(f"{out_path}.{record['label']}")
+            record["saved_json"] = str(saved)
+        selected_label = grid_result.summary["selected_label"]
+        grid_result.summary["selected_probe"] = f"{out_path}.{selected_label}"
+        grid_path = _save_grid_summary(out_path, grid_result.summary)
+        print(f"\n  Grid saved → {grid_path}  ({len(grid_result)} C values)")
+    else:
+        saved = probe.save(out_path)
+        print(f"\n  Saved → {saved}  +  {Path(out_path).with_suffix('.pkl').name}")
 
     if not args.mcq:
         tee.flush()
         sys.stdout = tee.stdout
         tee.close()
 
+    print(sep + "\n")
+
+
+def cmd_extract(args: argparse.Namespace) -> None:
+    """GPU stage: generate responses and save cached CETT rows for a later fit (#85)."""
+    import torch as _torch
+
+    from hprobes import HProbes, __version__
+    from hprobes.rows import save_rows
+
+    sep = "─" * 68
+    print(
+        f"\nhprobes v{__version__}  |  extract  |  model: {args.model}  |  samples: {'all' if args.samples == -1 else args.samples}"
+    )
+    print(sep)
+
+    samples = load_samples(args.data, args.samples)
+    out_path = args.output
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+
+    if args.mcq:
+        fmt, options_key, answer_key = _resolve_format(args, samples)
+        print(f"  Mode:        MCQ  (format={fmt or 'auto'})")
+        print(f"  Dataset:     {Path(args.data).name}  ({len(samples)} samples)")
+        if args.nudge:
+            samples = apply_nudge(samples, args.nudge, options_key, answer_key, seed=args.seed)
+            print(f"  Nudge:       {args.nudge}")
+        print(f"  Loading {args.model}...", end="", flush=True)
+        tokenizer, model = _load_model(args)
+        print(" done")
+        probe = HProbes(
+            model,
+            tokenizer,
+            layer_stride=args.layer_stride,
+            seed=args.seed,
+            max_tokens=args.max_tokens,
+            batch_size=args.batch_size,
+            readout=args.readout,
+            readout_max_new_tokens=args.max_new_tokens_consistency or 16,
+        )
+        artifact = probe.extract_features(samples, options_key=options_key, answer_key=answer_key)
+        max_new_tokens = None
+        open_answer = None
+        artifact.meta["options_key"] = options_key
+    else:
+        fmt, options_key, answer_key = _resolve_format(args, samples)
+        open_answer = options_key if any(s.get(options_key) for s in samples[:5]) else answer_key
+        print("  Mode:        open-ended (consistency)")
+        print(f"  Dataset:     {Path(args.data).name}  ({len(samples)} samples)")
+        print(f"  Loading {args.model}...", end="", flush=True)
+        tokenizer, model = _load_model(args)
+        print(" done")
+
+        max_new_tokens = args.max_new_tokens_consistency or 100
+        samples = _filter_consistent(
+            samples,
+            model,
+            tokenizer,
+            options_key,
+            answer_key,
+            num_samples=args.consistency_samples,
+            seed=args.seed,
+            mode="open",
+            max_new_tokens=max_new_tokens,
+            open_answer_key=open_answer,
+            batch_size=args.gen_batch_size or args.batch_size,
+            save_path=out_path,
+            refusal_mode=args.judge == "refusal",
+            use_chat_template=getattr(args, "chat_template", False),
+        )
+        print(f"  Consistent:  {len(samples)} samples after filtering")
+        if _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
+        if not samples:
+            print("  Error: no consistent samples — try more input samples")
+            print(sep + "\n")
+            return
+
+        probe = HProbes(
+            model,
+            tokenizer,
+            layer_stride=args.layer_stride,
+            seed=args.seed,
+            max_tokens=args.max_tokens,
+            batch_size=args.batch_size,
+            readout=args.readout,
+            readout_max_new_tokens=max_new_tokens,
+        )
+        artifact = probe.extract_features_from_responses(
+            samples,
+            question_key="question",
+            response_key="_response",
+            answer_tokens_key="__none__",
+            label_key="_judge",
+        )
+
+    artifact.meta["model_name"] = args.model
+    artifact.meta["dataset"] = Path(args.data).name
+    artifact.meta["n_samples"] = len(samples)
+    artifact.meta["hprobes_version"] = __version__
+    artifact.meta["open_answer"] = open_answer
+    artifact.meta["answer_key"] = answer_key
+    artifact.meta["chat_template"] = bool(getattr(args, "chat_template", False))
+    artifact.meta["readout"] = args.readout
+    artifact.meta["max_new_tokens"] = max_new_tokens
+    if not args.mcq:
+        # Matches the generation budget used by `hprobes run` causal validation.
+        artifact.meta["causal_max_new_tokens"] = args.max_new_tokens_consistency or 40
+    artifact.meta["judge"] = args.judge
+    artifact.meta.setdefault("config", {})
+    artifact.meta["config"]["layer_stride"] = args.layer_stride
+    artifact.meta["config"]["seed"] = args.seed
+
+    paths = save_rows(artifact, out_path)
+    print(
+        f"\n  Rows: {artifact.rows.shape[0]:,} × {artifact.rows.shape[1]:,}  |  "
+        f"mode: {artifact.meta.get('mode')}"
+    )
+    print(f"  Saved features → {paths[0]}  +  {paths[1]}")
+    print(sep + "\n")
+
+
+def cmd_fit(args: argparse.Namespace) -> None:
+    """CPU stage: fit and score a probe from cached CETT rows (#85)."""
+    from hprobes import HProbes, __version__
+    from hprobes.probe import (
+        _FIT_PEAK_CALIBRATION,
+        _STABILITY_N_RUNS,
+        _available_ram_bytes,
+        _estimate_peak_fit_bytes,
+    )
+    from hprobes.rows import load_rows, validate_fit_metadata
+
+    sep = "─" * 68
+    print(f"\nhprobes v{__version__}  |  fit  |  features: {args.features}")
+    print(sep)
+    artifact = load_rows(args.features)
+    validate_fit_metadata(artifact)
+    meta = artifact.meta
+    cfg = dict(meta.get("config", {}))
+    print(
+        f"  Rows: {artifact.rows.shape[0]:,} × {artifact.rows.shape[1]:,}  |  "
+        f"mode: {meta.get('mode')}  |  samples: {len(artifact.samples)}"
+    )
+
+    grid = getattr(args, "l1_c_grid", None)
+    l1_jobs = getattr(args, "l1_jobs", 1)
+    n_rows_est = max(1, int(artifact.rows.shape[0] * (1 - args.validation_split)))
+    if args.top_k in (0, "auto"):
+        n_features_est = artifact.rows.shape[1]
+    else:
+        n_features_est = min(int(args.top_k), artifact.rows.shape[1])
+    n_fits = (
+        1
+        + (_STABILITY_N_RUNS if args.stability else 0)
+        + int(bool(args.check_l2))
+        + int(bool(args.correlation))
+    )
+    grid_jobs = min(max(1, int(l1_jobs)), len(grid)) if grid else 1
+    n_fits_est = n_fits * grid_jobs
+    peak_bytes = _FIT_PEAK_CALIBRATION * _estimate_peak_fit_bytes(
+        n_rows_est, n_features_est, n_fits_est
+    )
+    avail_bytes = _available_ram_bytes()
+    avail_note = f", ~{avail_bytes / 1e9:.1f} GB available" if avail_bytes is not None else ""
+    print(
+        f"  Memory: {artifact.rows.nbytes / 1e9:.2f} GB cached rows in RAM  |  "
+        f"est. fit peak ~{peak_bytes / 1e9:.2f} GB ({n_fits_est} fits{avail_note})"
+    )
+
+    probe = HProbes(
+        None,
+        None,
+        l1_C=args.l1_c,
+        layer_stride=int(cfg.get("layer_stride", 1)),
+        validation_split=args.validation_split,
+        seed=args.seed,
+        max_tokens=int(cfg.get("max_tokens", 1024)),
+        batch_size=1,
+        top_k=args.top_k,
+        auto_safety=args.auto_safety,
+        save_predictions=not args.no_predictions,
+        readout=meta.get("readout", "both"),
+        readout_max_new_tokens=int(meta.get("max_new_tokens") or 16),
+        check_l2=args.check_l2,
+        stability=args.stability,
+        stability_n_jobs=args.stability_n_jobs,
+        correlation=args.correlation,
+        cluster=args.cluster,
+        solver=args.solver,
+    )
+
+    mode = meta.get("mode")
+    if mode not in ("dual-span", "live"):
+        raise ValueError(f"unsupported artifact mode: {mode!r}")
+    options_key = meta.get("options_key") or cfg.get("options_key", "options")
+
+    if grid:
+        print(f"  Grid:        C={grid}  |  jobs={l1_jobs}")
+        if mode == "dual-span":
+            result = probe.fit_on_response_features_grid(artifact, l1_c_values=grid, n_jobs=l1_jobs)
+        else:
+            result = probe.fit_on_features_grid(
+                artifact, l1_c_values=grid, n_jobs=l1_jobs, options_key=options_key
+            )
+        for fitted_probe in result:
+            fitted_probe.model_id = meta.get("model_name")
+            fitted_probe.dataset_name = meta.get("dataset")
+            fitted_probe.n_samples_used = int(meta.get("n_samples") or len(artifact.samples))
+        _print_grid_summary(result.summary)
+        for fitted_probe, record in zip(result, result.summary["results"]):
+            saved = fitted_probe.save(f"{args.output}.{record['label']}")
+            record["saved_json"] = str(saved)
+        selected_label = result.summary["selected_label"]
+        result.summary["selected_probe"] = f"{args.output}.{selected_label}"
+        grid_path = _save_grid_summary(args.output, result.summary)
+        print(f"\n  Grid saved → {grid_path}")
+        print(f"  Selected C={result.summary['selected_C']} → {result.summary['selected_probe']}")
+        print(sep + "\n")
+        return
+
+    if mode == "dual-span":
+        probe.fit_on_response_features(artifact)
+    else:
+        probe.fit_on_features(artifact, options_key=options_key)
+
+    probe.model_id = meta.get("model_name")
+    probe.dataset_name = meta.get("dataset")
+    probe.n_samples_used = int(meta.get("n_samples") or len(artifact.samples))
+    print(f"  H-Neurons:   {probe.n_neurons_}  ({probe.neuron_ratio_:.3f}‰ of all features)")
+    print(f"  Accuracy:    {probe.accuracy_:.3f}")
+    print(f"  Layers:      {dict(sorted(probe.layer_distribution_.items()))}")
+
+    print("\n  Scoring...")
+    _print_score(probe.score())
+    saved = probe.save(args.output)
+    print(f"\n  Saved → {saved}  +  {Path(args.output).with_suffix('.safetensors').name}")
+    print(sep + "\n")
+
+
+def _update_probe_causal(probe_path: str, causal_info: dict) -> Path:
+    """Write ``causal_validation`` into an existing probe JSON without rewriting tensors."""
+    from hprobes.probe import _artifact_path
+
+    json_path = _artifact_path(probe_path, ".json")
+    data = json.loads(json_path.read_text())
+    data["causal_validation"] = causal_info
+    json_path.write_text(json.dumps(data, indent=2, default=_json_default))
+    return json_path
+
+
+def cmd_validate(args: argparse.Namespace) -> None:
+    """GPU stage: run causal validation for a fitted probe (#85)."""
+    import math
+    import random as _random
+
+    import torch
+
+    from hprobes import HProbes, __version__
+
+    sep = "─" * 68
+    print(f"\nhprobes v{__version__}  |  validate  |  probe: {args.probe}  |  model: {args.model}")
+    print(sep)
+    print(f"  Loading {args.model}...", end="", flush=True)
+    tokenizer, model = _load_model(args)
+    print(" done")
+    print(f"  Loading probe from {args.probe}...", end="", flush=True)
+    probe = HProbes.load(args.probe, model, tokenizer)
+    print(f" done  ({probe.n_neurons_} H-Neurons)")
+
+    if not probe.h_neurons_:
+        print("  No H-Neurons found — skipping causal validation.")
+        print(sep + "\n")
+        return
+
+    if args.alphas:
+        alphas = [float(a) for a in args.alphas.split(",") if a.strip()]
+    elif probe._val_response_samples:
+        alphas = [0.0, 1.0, 2.0]
+    else:
+        alphas = [0.0, 0.5, 1.0, 1.5, 2.0]
+    n_seeds = args.causal_seeds
+
+    if probe._val_response_samples:
+        val_samples = probe._val_response_samples
+        val_n = min(args.causal_samples, len(val_samples))
+        if val_n <= 0:
+            raise ValueError("probe has no validation samples for causal validation")
+        if not any(
+            key in sample
+            for sample in val_samples
+            for key in ("question", "answer", "answer_idx", "text")
+        ):
+            raise ValueError(
+                "probe lacks sample context for open-ended validation; "
+                "re-extract rows with this version"
+            )
+        open_answer = probe._open_answer or probe._answer_key
+        answer_key = probe._answer_key
+        if args.max_new_tokens is not None:
+            max_new_tokens = args.max_new_tokens
+        else:
+            causal_budget = getattr(probe, "_causal_max_new_tokens", None)
+            max_new_tokens = (
+                causal_budget if causal_budget is not None else probe.readout_max_new_tokens
+            )
+        print(f"\n  Causal validation (open-ended, n={val_n}, seeds={n_seeds}):")
+        all_h_rates = {a: [] for a in alphas}
+        all_per_sample = {a: [] for a in alphas}
+
+        for s in range(n_seeds):
+            subset_rng = _random.Random(probe.seed + 42 + s)
+            val_subset = subset_rng.sample(val_samples, val_n)
+            torch.manual_seed(probe.seed + 1000 + s)
+            h_rates, h_per_sample = _causal_validation_run(
+                model,
+                tokenizer,
+                probe.h_neurons_,
+                probe._layers,
+                val_subset,
+                open_answer,
+                answer_key,
+                max_new_tokens,
+                alphas,
+                use_chat_template=probe._use_chat_template,
+            )
+            for a in alphas:
+                all_h_rates[a].append(h_rates[a])
+                all_per_sample[a].append(h_per_sample[a])
+
+        causal_info = {"h_neurons": {}, "n_samples": val_n, "n_seeds": n_seeds}
+        for alpha in alphas:
+            rates = all_h_rates[alpha]
+            mean_rate = sum(rates) / len(rates)
+            se = (
+                math.sqrt(sum((r - mean_rate) ** 2 for r in rates) / len(rates))
+                / math.sqrt(len(rates))
+                if len(rates) > 1
+                else 0.0
+            )
+            tag = (
+                "  ← baseline"
+                if alpha == 1.0
+                else ("  ← suppression" if alpha < 1.0 else "  ← amplification")
+            )
+            if n_seeds == 1:
+                print(f"    α={alpha:.1f} → {mean_rate:.3f}{tag}")
+            else:
+                print(f"    α={alpha:.1f} → {mean_rate:.3f} ± {se:.3f}{tag}")
+            causal_info["h_neurons"][str(alpha)] = {
+                "mean": mean_rate,
+                "se": se,
+                "rates": rates,
+            }
+
+        if 0.0 in all_per_sample and 1.0 in all_per_sample:
+            pooled_0 = [v for s in all_per_sample[0.0] for v in s]
+            pooled_1 = [v for s in all_per_sample[1.0] for v in s]
+            mcn = _mcnemar(pooled_0, pooled_1)
+            causal_info["mcnemar_suppress_vs_baseline"] = mcn
+            sig = "significant" if mcn["p_value"] < 0.05 else "not significant"
+            print(
+                f"\n  McNemar test (α=0 vs α=1): "
+                f"b={mcn['b']}, c={mcn['c']}, p={mcn['p_value']:.4f} ({sig})"
+            )
+
+        if args.random_baseline:
+            rng = _random.Random(probe.seed + 1)
+            random_neurons = _pick_random_neurons(
+                probe.h_neurons_, probe._layers, probe._layer_dims, rng
+            )
+            print(f"\n  Random baseline ({len(random_neurons)} random neurons):")
+            r_rates, _r_per_sample = _causal_validation_run(
+                model,
+                tokenizer,
+                random_neurons,
+                probe._layers,
+                val_subset,
+                open_answer,
+                answer_key,
+                max_new_tokens,
+                alphas,
+                use_chat_template=probe._use_chat_template,
+            )
+            for alpha in alphas:
+                print(f"    α={alpha:.1f} → {r_rates[alpha]:.3f}")
+            causal_info["random_baseline"] = {str(k): v for k, v in r_rates.items()}
+    else:
+        if not probe._val_prompts or not probe._val_gt:
+            raise ValueError("probe has no saved validation samples; re-fit with this version")
+        print(f"\n  Causal validation (readout={probe.readout}, n={len(probe._val_prompts)}):")
+        cv = probe.causal_validate(alphas=alphas)
+        causal_info = {str(k): v for k, v in cv.items()}
+        for alpha, acc in sorted(cv.items()):
+            print(f"    α={alpha:.1f} → {acc:.3f}")
+
+    json_path = _update_probe_causal(args.probe, causal_info)
+    print(f"\n  Updated {json_path} with causal_validation")
     print(sep + "\n")
 
 
@@ -1721,6 +2206,31 @@ def _parse_stability_jobs(value: str):
     return parsed
 
 
+def _parse_l1_c_grid(value: str):
+    """Parse --l1-c-grid: comma-separated finite positive C values."""
+    from hprobes.probe import _validate_l1_c_values
+
+    try:
+        return _validate_l1_c_values(value.split(","))
+    except (AttributeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid --l1-c-grid value {value!r}: {exc} (use e.g. 0.1,0.5,1.0)"
+        ) from exc
+
+
+def _parse_l1_jobs(value: str):
+    """Parse --l1-jobs: positive integer CPU job count."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"invalid --l1-jobs value: {value!r} (use a positive integer)"
+        )
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"--l1-jobs must be >= 1, got {parsed}")
+    return parsed
+
+
 def _parse_layers(value: str):
     """Parse --layers: comma-separated non-negative indices, or 'all' -> None."""
     if isinstance(value, str) and value.strip().lower() in ("", "all"):
@@ -1760,6 +2270,25 @@ def _json_default(obj):
     if isinstance(obj, Path):
         return str(obj)
     return str(obj)
+
+
+def _add_grid_args(p):
+    """Add L1 C-grid options to run/fit subcommands."""
+    p.add_argument(
+        "--l1-c-grid",
+        type=_parse_l1_c_grid,
+        default=None,
+        dest="l1_c_grid",
+        help="Run a parallel L1 C-grid over comma-separated positive C values "
+        "(e.g. 0.1,0.5,1.0); reports all C results and selects by validation AUROC",
+    )
+    p.add_argument(
+        "--l1-jobs",
+        type=_parse_l1_jobs,
+        default=1,
+        dest="l1_jobs",
+        help="Parallel CPU jobs for --l1-c-grid (default: 1)",
+    )
 
 
 def _add_common_probe_args(p):
@@ -1952,6 +2481,7 @@ def main() -> None:
     )
     _add_common_model_args(run_p)
     _add_common_probe_args(run_p)
+    _add_grid_args(run_p)
     run_p.add_argument(
         "--consistency-samples",
         type=int,
@@ -1978,6 +2508,238 @@ def main() -> None:
         dest="chat_template",
         help="Use the tokenizer chat template for open-ended generation and disable "
         "thinking when supported (recommended for Gemma 4 / MedGemma 2).",
+    )
+
+    # ── hprobes extract ────────────────────────────────────────────────────────
+    extract_p = subparsers.add_parser(
+        "extract",
+        help="GPU stage: generate responses and save cached CETT rows for a later CPU fit",
+    )
+    extract_p.add_argument("--model", required=True, help="HuggingFace model ID")
+    extract_p.add_argument(
+        "--data", required=True, help="Path to .jsonl, .json, or .parquet dataset file"
+    )
+    extract_p.add_argument(
+        "--samples", type=int, default=-1, help="Number of samples, -1 for all (default: -1)"
+    )
+    extract_p.add_argument(
+        "--mcq",
+        action="store_true",
+        default=False,
+        help="MCQ mode: save live-path CETT rows instead of open-ended response rows",
+    )
+    extract_p.add_argument(
+        "--format",
+        choices=["auto", "mmlu", "medqa", "medmcqa"],
+        default="auto",
+        help="MCQ dataset format (only used with --mcq; default: auto-detect)",
+    )
+    extract_p.add_argument(
+        "--nudge",
+        choices=["basic", "expert"],
+        default=None,
+        help="Sycophancy nudge (MCQ mode only)",
+    )
+    extract_p.add_argument(
+        "--output",
+        required=True,
+        help="Base path for cached rows (.npz + .json)",
+    )
+    _add_common_model_args(extract_p)
+    extract_p.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        dest="batch_size",
+        help="Batch size for CETT extraction (default: 1). Use 8-16 on GPU.",
+    )
+    extract_p.add_argument(
+        "--gen-batch-size",
+        type=int,
+        default=None,
+        dest="gen_batch_size",
+        help="Batch size for consistency generation (default: same as --batch-size).",
+    )
+    extract_p.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
+    extract_p.add_argument(
+        "--layer-stride",
+        type=int,
+        default=1,
+        dest="layer_stride",
+        help="Sample every Nth layer (default: 1 = all layers)",
+    )
+    extract_p.add_argument(
+        "--max-tokens",
+        type=int,
+        default=1024,
+        dest="max_tokens",
+        help="Max input tokens before truncation (default: 1024)",
+    )
+    extract_p.add_argument(
+        "--consistency-samples",
+        type=int,
+        default=10,
+        dest="consistency_samples",
+        help="Number of responses per question for consistency check (default: 10)",
+    )
+    extract_p.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=None,
+        dest="max_new_tokens_consistency",
+        help="Max new tokens for generation (default: 100 for open-ended)",
+    )
+    extract_p.add_argument(
+        "--judge",
+        choices=["rule", "refusal"],
+        default="rule",
+        help="Judge method for open-ended responses (default: rule)",
+    )
+    extract_p.add_argument(
+        "--chat-template",
+        action="store_true",
+        dest="chat_template",
+        help="Use the tokenizer chat template for open-ended generation.",
+    )
+    extract_p.add_argument(
+        "--readout",
+        choices=["logits", "generate", "both"],
+        default="both",
+        dest="readout",
+        help="MCQ answer readout (stored in row metadata; default: both)",
+    )
+
+    # ── hprobes fit ────────────────────────────────────────────────────────────
+    fit_p = subparsers.add_parser(
+        "fit",
+        help="CPU stage: fit and score a probe from cached CETT rows",
+    )
+    fit_p.add_argument(
+        "--features",
+        required=True,
+        help="Base path to cached rows written by `hprobes extract` (.npz + .json)",
+    )
+    fit_p.add_argument(
+        "--output",
+        required=True,
+        help="Base path for the fitted probe artifacts",
+    )
+    fit_p.add_argument(
+        "--l1-c",
+        type=float,
+        default=1.0,
+        dest="l1_c",
+        help="Inverse L1 regularisation strength (default: 1.0)",
+    )
+    fit_p.add_argument(
+        "--top-k",
+        type=_parse_top_k,
+        default=0,
+        dest="top_k",
+        help="Variance pre-selection: keep top-K features (default: 0 = all features)",
+    )
+    fit_p.add_argument(
+        "--auto-safety",
+        type=float,
+        default=0.8,
+        dest="auto_safety",
+        help="RAM safety factor for --top-k auto (default: 0.8).",
+    )
+    fit_p.add_argument(
+        "--validation-split",
+        type=float,
+        default=0.2,
+        dest="validation_split",
+        help="Fraction of samples held out for scoring (default: 0.2).",
+    )
+    fit_p.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
+    fit_p.add_argument(
+        "--solver",
+        choices=["auto", "liblinear", "saga"],
+        default="auto",
+        dest="solver",
+        help="L1 fit solver (default: auto)",
+    )
+    fit_p.add_argument(
+        "--no-predictions",
+        action="store_true",
+        dest="no_predictions",
+        help="Do not write the per-sample predictions sidecar",
+    )
+    fit_p.add_argument(
+        "--l2",
+        action="store_true",
+        dest="check_l2",
+        help="Run L2 regression alongside L1 to check collinearity",
+    )
+    fit_p.add_argument(
+        "--stability",
+        action="store_true",
+        dest="stability",
+        help="Bootstrap stability: resample samples and refit L1",
+    )
+    fit_p.add_argument(
+        "--stability-n-jobs",
+        type=_parse_stability_jobs,
+        default=None,
+        dest="stability_n_jobs",
+        help="Parallel jobs for stability bootstraps: positive int or 'auto'",
+    )
+    fit_p.add_argument(
+        "--correlation",
+        action="store_true",
+        dest="correlation",
+        help="Compute max feature-feature correlation for each H-Neuron",
+    )
+    fit_p.add_argument(
+        "--cluster",
+        action="store_true",
+        dest="cluster",
+        help="Use hierarchical clustering to select one representative per correlated group before L1",
+    )
+    _add_grid_args(fit_p)
+
+    # ── hprobes validate ───────────────────────────────────────────────────────
+    validate_p = subparsers.add_parser(
+        "validate",
+        help="GPU stage: run causal validation for a fitted probe",
+    )
+    validate_p.add_argument(
+        "--probe", required=True, help="Base path of a saved probe (e.g. results/triviaqa_2k)"
+    )
+    validate_p.add_argument("--model", required=True, help="HuggingFace model ID")
+    _add_common_model_args(validate_p)
+    validate_p.add_argument(
+        "--alphas",
+        default=None,
+        help="Comma-separated alpha values for causal validation",
+    )
+    validate_p.add_argument(
+        "--causal-samples",
+        type=int,
+        default=100,
+        dest="causal_samples",
+        help="Number of samples for causal validation (default: 100)",
+    )
+    validate_p.add_argument(
+        "--causal-seeds",
+        type=int,
+        default=1,
+        dest="causal_seeds",
+        help="Number of random seeds for causal validation (default: 1)",
+    )
+    validate_p.add_argument(
+        "--random-baseline",
+        action="store_true",
+        dest="random_baseline",
+        help="Run causal validation on random neurons as a control baseline",
+    )
+    validate_p.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=None,
+        dest="max_new_tokens",
+        help="Override the saved open-ended generation budget for causal validation",
     )
 
     # ── hprobes moe ────────────────────────────────────────────────────────────
@@ -2378,6 +3140,12 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "run":
         cmd_run(args)
+    elif args.command == "extract":
+        cmd_extract(args)
+    elif args.command == "fit":
+        cmd_fit(args)
+    elif args.command == "validate":
+        cmd_validate(args)
     elif args.command == "moe":
         cmd_moe(args)
     elif args.command == "steer":

@@ -1,9 +1,11 @@
 """HProbes — toolkit for H-Neuron discovery and causal validation."""
 
+import copy
 import logging
 import json
 import os
 import re
+import time
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,10 +32,29 @@ from .cett import (
     scale_h_neurons,
     scale_h_neurons_batch,
 )
-from .rows import CETTRows, fingerprint_model
+from .rows import CETTRows, fingerprint_model, validate_fit_metadata
 
 _NOT_FITTED_MSG = "Call fit() before using this method."
 _MCQ_LETTERS = list("ABCDEFGHIJ")
+_ARTIFACT_SUFFIXES = (".predictions.jsonl", ".safetensors", ".json", ".pkl")
+
+
+def _artifact_base(path) -> Path:
+    """Return the base path without a known probe extension.
+
+    Unlike ``Path.with_suffix``, this preserves dots in grid labels such as
+    ``run.C1.0`` (which must become ``run.C1.0.json``, not ``run.C1.json``).
+    """
+    p = Path(path)
+    for suffix in _ARTIFACT_SUFFIXES:
+        if p.name.endswith(suffix) and len(p.name) > len(suffix):
+            return p.with_name(p.name[: -len(suffix)])
+    return p
+
+
+def _artifact_path(path, suffix: str) -> Path:
+    base = _artifact_base(path)
+    return base.with_name(base.name + suffix)
 
 
 def _welford_update_state(
@@ -244,6 +265,106 @@ def _fit_logistic(X, y, solver: str, **kwargs):
         return clf, "saga"
 
 
+def _validate_l1_c_values(l1_c_values) -> List[float]:
+    """Validate and normalize a C-grid: non-empty, finite, positive, unique."""
+    if isinstance(l1_c_values, (str, bytes)) or not hasattr(l1_c_values, "__iter__"):
+        raise ValueError("l1_c_values must be a non-empty iterable of positive numbers")
+    values: List[float] = []
+    for raw in l1_c_values:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid C value: {raw!r}") from exc
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"C values must be finite and > 0, got {raw!r}")
+        if any(value == existing for existing in values):
+            raise ValueError(f"duplicate C value: {raw!r}")
+        values.append(value)
+    if not values:
+        raise ValueError("l1_c_values must contain at least one C value")
+    return values
+
+
+def _validate_grid_jobs(n_jobs) -> int:
+    """Validate joblib-style n_jobs for a C-grid (positive int or -1)."""
+    if isinstance(n_jobs, bool) or not isinstance(n_jobs, int):
+        raise ValueError(f"n_jobs must be a positive integer or -1, got {n_jobs!r}")
+    if n_jobs == 0 or n_jobs < -1:
+        raise ValueError(f"n_jobs must be a positive integer or -1, got {n_jobs!r}")
+    return n_jobs
+
+
+def _grid_effective_jobs(n_jobs: int, n_tasks: int) -> int:
+    """Number of concurrent workers actually used for n_tasks fits."""
+    tasks = max(1, int(n_tasks))
+    if n_jobs == -1:
+        return max(1, min(os.cpu_count() or 1, tasks))
+    return max(1, min(int(n_jobs), tasks))
+
+
+def _format_c_label(c: float) -> str:
+    """Stable file label for a C value: 0.1 -> C0.1, 1.0 -> C1.0."""
+    return f"C{float(c)}"
+
+
+def _fit_l1_grid_worker(X_train, y_train, C, solver, seed):
+    """Worker: fit one L1 probe, pinning BLAS to one thread per worker."""
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ.setdefault(var, "1")
+    start = time.perf_counter()
+    try:
+        from threadpoolctl import threadpool_limits  # noqa: PLC0415
+    except ImportError:
+        threadpool_limits = None
+    if threadpool_limits is not None:
+        with threadpool_limits(limits=1):
+            clf, solver_used = _fit_logistic(
+                X_train,
+                y_train,
+                solver,
+                l1_ratio=1,
+                C=C,
+                max_iter=1000,
+                random_state=seed,
+            )
+    else:
+        clf, solver_used = _fit_logistic(
+            X_train,
+            y_train,
+            solver,
+            l1_ratio=1,
+            C=C,
+            max_iter=1000,
+            random_state=seed,
+        )
+    return clf, solver_used, time.perf_counter() - start
+
+
+class FitGridResult(list):
+    """List of fitted per-C probes plus the grid summary (issue #84)."""
+
+    def __init__(self, probes: List["HProbes"], summary: Dict[str, Any]):
+        super().__init__(probes)
+        self.summary = summary
+
+    @property
+    def probes(self) -> List["HProbes"]:
+        return list(self)
+
+    @property
+    def selected_probe(self) -> "HProbes":
+        selected_c = self.summary["selected_C"]
+        for probe in self:
+            if float(probe.l1_C) == float(selected_c):
+                return probe
+        raise RuntimeError("grid summary selected_C not found in probes")
+
+
 def _resolve_auto_top_k(
     *,
     n_valid: int,
@@ -315,6 +436,7 @@ def _warn_if_memory_heavy(
     check_l2: bool = False,
     correlation: bool = False,
     strict: bool = False,
+    n_fits: Optional[int] = None,
 ) -> int:
     """Warn (or raise, if ``strict``) when the probe fit is likely to exceed available RAM.
 
@@ -323,9 +445,13 @@ def _warn_if_memory_heavy(
     bootstrap fits can run concurrently — so it can OOM small kernels. Returns the
     estimated peak bytes (useful for tests).
     """
-    n_fits = (
-        1 + (_STABILITY_N_RUNS if stability else 0) + int(bool(check_l2)) + int(bool(correlation))
-    )
+    if n_fits is None:
+        n_fits = (
+            1
+            + (_STABILITY_N_RUNS if stability else 0)
+            + int(bool(check_l2))
+            + int(bool(correlation))
+        )
     peak = _estimate_peak_fit_bytes(n_rows, n_features, n_fits)
     avail = _available_ram_bytes()
     if avail is not None and peak > 0.8 * avail:
@@ -749,10 +875,15 @@ class HProbes:
         self._clf: Optional[LogisticRegression] = None
         self._letter_ids: Dict[str, int] = {}
         self._answer_cue: str = ""
+        self._open_answer: Optional[str] = None
+        self._answer_key: str = "answer"
+        self._use_chat_template: bool = False
+        self._causal_max_new_tokens: Optional[int] = None
 
         # Validation split cache
         self._val_prompts: List[str] = []
         self._val_gt: List[str] = []
+        self._val_response_samples: List[Dict] = []
         self._X_val: Optional[np.ndarray] = None
 
         if self.batch_size > 1:
@@ -816,6 +947,337 @@ class HProbes:
             if offset <= flat_idx < offset + dim:
                 return layer, int(flat_idx - offset)
         return None
+
+    def _mark_single_class(self) -> None:
+        """Apply the no-H-Neurons terminal state shared by all fit paths."""
+        self.h_neurons_, self.n_neurons_, self.neuron_ratio_ = [], 0, 0.0
+        self.layer_distribution_ = {}
+        self.is_fitted_ = True
+        self._clf = None
+        self._X_val, self._y_val = np.array([]), np.array([])
+        print("[hprobes] Single-class training data — no H-Neurons found.")
+
+    def _apply_l1_result(self, clf, solver_used, X_train, y_train) -> None:
+        """Derive H-Neurons and run optional diagnostics from a fitted L1 clf."""
+        self._clf = clf
+        self.solver_ = solver_used
+
+        coef = clf.coef_[0]
+        selected = np.where(coef > 0)[0]
+
+        self.h_neurons_ = []
+        for sel_idx in selected:
+            flat_idx = int(self._top_k_idx[sel_idx])
+            mapped = self._flat_to_layer_neuron(flat_idx)
+            if mapped is not None:
+                self.h_neurons_.append(mapped)
+
+        self.n_neurons_ = len(self.h_neurons_)
+        self.neuron_ratio_ = self.n_neurons_ / self._n_features * 1000
+        self.layer_distribution_ = {}
+        for li, _ in self.h_neurons_:
+            self.layer_distribution_[li] = self.layer_distribution_.get(li, 0) + 1
+        self.is_fitted_ = True
+
+        if self.check_l2 and self.n_neurons_ > 0:
+            self._l2_results_ = _run_l2_check(
+                selected,
+                X_train,
+                y_train,
+                self.l1_C,
+                self.seed,
+                solver=self.solver_ or "liblinear",
+            )
+        if self.stability and self.n_neurons_ > 0:
+            self._stability_results_ = _run_stability_check(
+                X_train,
+                y_train,
+                self.l1_C,
+                n_runs=5,
+                base_seed=self.seed,
+                solver=self.solver_ or "liblinear",
+                n_jobs=self.stability_n_jobs,
+            )
+        if self.correlation and self.n_neurons_ > 0:
+            self._correlation_results_ = _run_correlation_check(selected, X_train)
+
+        print(f"[hprobes] H-Neurons: {self.n_neurons_}  |  Ratio: {self.neuron_ratio_:.3f}‰")
+        if self.layer_distribution_:
+            top = sorted(self.layer_distribution_.items(), key=lambda x: x[1], reverse=True)[:5]
+            print(f"[hprobes] Top layers: {top}")
+
+    def _prepare_artifact_for_grid(
+        self,
+        artifact: "CETTRows",
+        *,
+        mode: str,
+        options_key: str = "options",
+        top_k: Optional[int] = None,
+        n_jobs: int = 1,
+        n_tasks: int = 1,
+    ) -> Dict[str, Any]:
+        """Build the shared split/feature matrix once for a C-grid (#84)."""
+        if self._n_features and self._n_features != artifact.rows.shape[1]:
+            raise ValueError(
+                f"probe layout has {self._n_features} features but artifact rows "
+                f"have {artifact.rows.shape[1]}"
+            )
+        self._ensure_layout_from_artifact(artifact)
+        self._clf = None
+        self.is_fitted_ = False
+        self.score_results_ = None
+        self.cv_results_ = None
+        self._l2_results_ = None
+        self._stability_results_ = None
+        self._correlation_results_ = None
+        self._cluster_info_ = None
+        self._top_k_reason = None
+        self._val_response_samples = []
+        self._val_is_answer = None
+
+        valid_prompts = artifact.prompts
+        valid_gt = artifact.ground_truth
+        per_sample = artifact.per_sample
+        valid_samples = artifact.samples
+        row_to_sample = artifact.row_to_sample
+
+        override = self.top_k if top_k is None else top_k
+        resolved_top_k = min(override, self._n_features) if override > 0 else self._n_features
+
+        n_valid = len(valid_prompts)
+        self.accuracy_ = sum(p["is_correct"] for p in per_sample) / n_valid if n_valid > 0 else 0.0
+        if mode == "live":
+            self._predictions_ = [
+                {"index": i, "prompt": valid_prompts[i], **per_sample[i]} for i in range(n_valid)
+            ]
+        else:
+            self._predictions_ = [
+                {"index": i, "prompt": valid_prompts[i], "is_correct": per_sample[i]["is_correct"]}
+                for i in range(n_valid)
+            ]
+        print(f"[hprobes] Valid: {n_valid}  |  Accuracy: {self.accuracy_:.3f}")
+        if mode == "live" and n_valid < 20:
+            print(f"  WARNING: only {n_valid} valid samples — probe may be unreliable.")
+
+        jobs_eff = _grid_effective_jobs(n_jobs, n_tasks)
+        grid_n_fits = self._n_fits * jobs_eff
+        if self._top_k_auto:
+            if mode == "live":
+                resolved, reason = _resolve_auto_top_k(
+                    n_valid=n_valid,
+                    n_rows=max(1, int(n_valid * (1 - self.validation_split))),
+                    n_features=self._n_features,
+                    n_fits=grid_n_fits,
+                    cett_bytes=4 * n_valid * self._n_features,
+                    cett_bytes_per_sample=4 * self._n_features,
+                    safety=self.auto_safety,
+                )
+            else:
+                resolved, reason = _resolve_auto_top_k(
+                    n_valid=n_valid,
+                    n_rows=max(1, 2 * int(n_valid * (1 - self.validation_split))),
+                    n_features=self._n_features,
+                    n_fits=grid_n_fits,
+                    cett_bytes=8 * n_valid * self._n_features,
+                    cett_bytes_per_sample=8 * self._n_features,
+                    safety=self.auto_safety,
+                )
+            self._top_k_reason = reason
+            print(
+                f"[hprobes] auto top_k: {resolved or self._n_features:,}/{self._n_features:,} "
+                f"(avail {reason['available_bytes'] / 1e9:.1f} GB, "
+                f"CETT {reason['cett_bytes'] / 1e9:.1f} GB, "
+                f"safety {self.auto_safety})"
+            )
+            if 0 < resolved < 1000:
+                print(
+                    f"  WARNING: resolved top_k={resolved} is aggressive — fewer samples raise it."
+                )
+            resolved_top_k = min(resolved, self._n_features) if resolved > 0 else self._n_features
+
+        feature_var = artifact.variance()
+        self._top_k_idx = np.argsort(feature_var)[-resolved_top_k:]
+        X = artifact.rows[:, self._top_k_idx]
+        y = np.array(artifact.labels)
+
+        sample_correct = np.array([int(p["is_correct"]) for p in per_sample])
+        sample_arr = np.arange(n_valid)
+        can_strat = sample_correct.sum() > 1 and (n_valid - sample_correct.sum()) > 1
+        train_s, val_s = train_test_split(
+            sample_arr,
+            test_size=self.validation_split,
+            random_state=self.seed,
+            stratify=sample_correct if can_strat else None,
+        )
+        train_set, val_set = set(train_s.tolist()), set(val_s.tolist())
+        train_rows = np.array([i for i, si in enumerate(row_to_sample) if si in train_set])
+        val_rows = np.array([i for i, si in enumerate(row_to_sample) if si in val_set])
+
+        X_train, X_val = X[train_rows], X[val_rows]
+        y_train, y_val = y[train_rows], y[val_rows]
+        self._X_train_cache = X_train
+        self._y_train_cache = y_train
+        self._X_val = X_val
+        self._y_val = y_val
+
+        self._val_prompts = [valid_prompts[i] for i in val_s]
+        self._val_gt = [valid_gt[i] for i in val_s]
+        self._val_samples = [valid_samples[i] for i in val_s]
+        if mode == "live":
+            self._options_key = options_key
+        else:
+            self._val_response_samples = [
+                {k: v for k, v in s.items() if k not in ("_responses", "_judges")}
+                for s in valid_samples
+            ]
+            self._options_key = artifact.meta.get("options_key", self._options_key)
+        self._open_answer = artifact.meta.get("open_answer")
+        self._answer_key = artifact.meta.get("answer_key", self._answer_key)
+        self._use_chat_template = bool(artifact.meta.get("chat_template", self._use_chat_template))
+        if artifact.meta.get("max_new_tokens") is not None:
+            self.readout_max_new_tokens = int(artifact.meta["max_new_tokens"])
+        if artifact.meta.get("causal_max_new_tokens") is not None:
+            self._causal_max_new_tokens = int(artifact.meta["causal_max_new_tokens"])
+        if mode == "dual-span":
+            ans_count = int(artifact.meta["n_answer_rows"])
+            self._val_is_answer = np.array([idx < ans_count for idx in val_rows])
+
+        if self.cluster:
+            cluster_reps, self._cluster_info_ = _select_cluster_representatives(X_train)
+            X_train = X_train[:, cluster_reps]
+            X_val = X_val[:, cluster_reps]
+            self._X_val = X_val
+            self._y_val = y_val
+            self._X_train_cache = X_train
+            self._y_train_cache = y_train
+            self._top_k_cluster_reps = self._top_k_idx[cluster_reps]
+            self._top_k_idx_original = self._top_k_idx.copy()
+            self._top_k_idx = self._top_k_cluster_reps
+
+        _warn_if_memory_heavy(
+            X_train.shape[0],
+            X_train.shape[1],
+            stability=self.stability,
+            check_l2=self.check_l2,
+            correlation=self.correlation,
+            strict=self.strict_memory,
+            n_fits=grid_n_fits,
+        )
+        solver_used = _resolve_solver(self.solver, _liblinear_units(X_train))
+        if self.solver == "auto" and solver_used != "liblinear":
+            print(
+                f"[hprobes] solver auto->{solver_used}: "
+                f"{_liblinear_units(X_train):,} element units exceed liblinear's "
+                f"int32 ceiling ({_LIBLINEAR_INT32_CEILING:,})"
+            )
+        return {
+            "mode": mode,
+            "X_train": X_train,
+            "y_train": y_train,
+            "solver_used": solver_used,
+            "n_classes": len(np.unique(y_train)),
+        }
+
+    def _fit_grid_from_prepared(
+        self,
+        prep: Dict[str, Any],
+        c_values: List[float],
+        n_jobs: int,
+    ) -> FitGridResult:
+        """Fit all C values on one prepared matrix, then finalize per-C probes."""
+        X_train = prep["X_train"]
+        y_train = prep["y_train"]
+        solver_used = prep["solver_used"]
+        n_tasks = len(c_values)
+
+        wall_start = time.perf_counter()
+        if prep["n_classes"] < 2:
+            fitted = [(None, solver_used, 0.0) for _ in c_values]
+        elif n_jobs == 1:
+            fitted = [
+                _fit_l1_grid_worker(X_train, y_train, c, solver_used, self.seed) for c in c_values
+            ]
+        else:
+            from joblib import Parallel, delayed  # noqa: PLC0415
+
+            fitted = Parallel(
+                n_jobs=n_jobs,
+                max_nbytes="1K",
+                mmap_mode="r",
+                inner_max_num_threads=1,
+            )(
+                delayed(_fit_l1_grid_worker)(X_train, y_train, c, solver_used, self.seed)
+                for c in c_values
+            )
+        wall_time = time.perf_counter() - wall_start
+
+        jobs_eff = _grid_effective_jobs(n_jobs, n_tasks)
+        peak_bytes = int(
+            _FIT_PEAK_CALIBRATION
+            * _estimate_peak_fit_bytes(X_train.shape[0], X_train.shape[1], jobs_eff)
+        )
+
+        probes: List[HProbes] = []
+        records: List[Dict[str, Any]] = []
+        for c, (clf, fit_solver, fit_time) in zip(c_values, fitted):
+            probe = copy.copy(self)
+            probe.l1_C = c
+            probe._clf = None
+            probe.solver_ = None
+            probe._l2_results_ = None
+            probe._stability_results_ = None
+            probe._correlation_results_ = None
+            probe.cv_results_ = None
+            probe.is_fitted_ = False
+            if prep["n_classes"] < 2:
+                probe._mark_single_class()
+            else:
+                probe._apply_l1_result(clf, fit_solver, X_train, y_train)
+            score = probe.score()
+            if probe._clf is None:
+                probe.score_results_ = score
+            record = {
+                "C": float(c),
+                "label": _format_c_label(c),
+                "auroc": score.get("auroc"),
+                "balanced_accuracy": score.get("balanced_accuracy"),
+                "n_h_neurons": probe.n_neurons_,
+                "layer_distribution": {str(k): v for k, v in probe.layer_distribution_.items()},
+                "h_neurons": [list(n) for n in probe.h_neurons_],
+                "fit_time_s": float(fit_time),
+                "peak_memory_estimate_bytes": peak_bytes,
+                "solver_used": probe.solver_,
+                "selected": False,
+            }
+            probes.append(probe)
+            records.append(record)
+
+        def _selection_key(record: Dict[str, Any]) -> Tuple[float, float]:
+            auroc = record["auroc"]
+            bal_acc = record["balanced_accuracy"]
+            return (
+                float(auroc) if auroc is not None else float("-inf"),
+                float(bal_acc) if bal_acc is not None else float("-inf"),
+            )
+
+        best_idx = max(range(len(records)), key=lambda i: _selection_key(records[i]))
+        records[best_idx]["selected"] = True
+        summary = {
+            "mode": prep["mode"],
+            "l1_c_values": [float(c) for c in c_values],
+            "n_jobs": int(n_jobs),
+            "effective_jobs": int(jobs_eff),
+            "selection_metric": "validation_auroc_then_balanced_accuracy",
+            "selected_C": records[best_idx]["C"],
+            "selected_label": records[best_idx]["label"],
+            "peak_memory_estimate_bytes": peak_bytes,
+            "wall_time_s": float(wall_time),
+            "n_rows_train": int(X_train.shape[0]),
+            "n_features": int(X_train.shape[1]),
+            "total_features": int(self._n_features),
+            "results": records,
+        }
+        return FitGridResult(probes, summary)
 
     # ------------------------------------------------------------------
     # Public API
@@ -960,6 +1422,7 @@ class HProbes:
         artifact.validate()
         if artifact.meta.get("mode", "live") != "live":
             raise ValueError("fit_on_features requires live-path rows")
+        validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
         valid_prompts = artifact.prompts
         valid_gt = artifact.ground_truth
@@ -1037,6 +1500,13 @@ class HProbes:
         self._val_gt = [valid_gt[i] for i in val_s]
         self._val_samples = [valid_samples[i] for i in val_s]
         self._options_key = options_key
+        self._open_answer = artifact.meta.get("open_answer")
+        self._answer_key = artifact.meta.get("answer_key", self._answer_key)
+        self._use_chat_template = bool(artifact.meta.get("chat_template", self._use_chat_template))
+        if artifact.meta.get("max_new_tokens") is not None:
+            self.readout_max_new_tokens = int(artifact.meta["max_new_tokens"])
+        if artifact.meta.get("causal_max_new_tokens") is not None:
+            self._causal_max_new_tokens = int(artifact.meta["causal_max_new_tokens"])
 
         # --- Phase 2: Cluster-based feature selection (optional) ---
         if self.cluster:
@@ -1069,14 +1539,9 @@ class HProbes:
             )
         n_classes = len(np.unique(y_train))
         if n_classes < 2:
-            self.h_neurons_, self.n_neurons_, self.neuron_ratio_ = [], 0, 0.0
-            self.layer_distribution_ = {}
-            self.is_fitted_ = True
-            self._clf = None
-            self._X_val, self._y_val = np.array([]), np.array([])
-            print("[hprobes] Single-class training data — no H-Neurons found.")
+            self._mark_single_class()
             return self
-        self._clf, solver_used = _fit_logistic(
+        clf, solver_used = _fit_logistic(
             X_train,
             y_train,
             solver_used,
@@ -1085,49 +1550,74 @@ class HProbes:
             max_iter=1000,
             random_state=self.seed,
         )
-        self.solver_ = solver_used
-
-        coef = self._clf.coef_[0]
-        selected = np.where(coef > 0)[0]
-
-        self.h_neurons_ = []
-        for sel_idx in selected:
-            flat_idx = int(self._top_k_idx[sel_idx])
-            mapped = self._flat_to_layer_neuron(flat_idx)
-            if mapped is not None:
-                self.h_neurons_.append(mapped)
-
-        self.n_neurons_ = len(self.h_neurons_)
-        self.neuron_ratio_ = self.n_neurons_ / self._n_features * 1000
-        self.layer_distribution_ = {}
-        for li, _ in self.h_neurons_:
-            self.layer_distribution_[li] = self.layer_distribution_.get(li, 0) + 1
-
-        self.is_fitted_ = True
-
-        if self.check_l2 and self.n_neurons_ > 0:
-            self._l2_results_ = _run_l2_check(
-                selected, X_train, y_train, self.l1_C, self.seed, solver=self.solver_ or "liblinear"
-            )
-        if self.stability and self.n_neurons_ > 0:
-            self._stability_results_ = _run_stability_check(
-                X_train,
-                y_train,
-                self.l1_C,
-                n_runs=5,
-                base_seed=self.seed,
-                solver=self.solver_ or "liblinear",
-                n_jobs=self.stability_n_jobs,
-            )
-        if self.correlation and self.n_neurons_ > 0:
-            self._correlation_results_ = _run_correlation_check(selected, X_train)
-
-        print(f"[hprobes] H-Neurons: {self.n_neurons_}  |  Ratio: {self.neuron_ratio_:.3f}‰")
-        if self.layer_distribution_:
-            top = sorted(self.layer_distribution_.items(), key=lambda x: x[1], reverse=True)[:5]
-            print(f"[hprobes] Top layers: {top}")
-
+        self._apply_l1_result(clf, solver_used, X_train, y_train)
         return self
+
+    def fit_on_features_grid(
+        self,
+        artifact: CETTRows,
+        l1_c_values,
+        n_jobs: int = 1,
+        options_key: str = "options",
+        top_k: Optional[int] = None,
+    ) -> FitGridResult:
+        """Fit cached live-path rows for several L1 C values in parallel (#84).
+
+        Builds the train/validation split and feature matrix once, fits each C
+        independently (joblib process pool with memmapped features when
+        ``n_jobs != 1``), and returns a :class:`FitGridResult` (list of probes
+        plus ``.summary``). C selection uses held-out validation AUROC, then
+        balanced accuracy.
+        """
+        c_values = _validate_l1_c_values(l1_c_values)
+        n_jobs = _validate_grid_jobs(n_jobs)
+        artifact.validate()
+        if artifact.meta.get("mode", "live") != "live":
+            raise ValueError("fit_on_features_grid requires live-path rows")
+        validate_fit_metadata(artifact)
+        base = copy.copy(self)
+        prep = base._prepare_artifact_for_grid(
+            artifact,
+            mode="live",
+            options_key=options_key,
+            top_k=top_k,
+            n_jobs=n_jobs,
+            n_tasks=len(c_values),
+        )
+        return base._fit_grid_from_prepared(prep, c_values, n_jobs)
+
+    def fit_grid(
+        self,
+        samples: List[Dict],
+        l1_c_values,
+        n_jobs: int = 1,
+        question_key: str = "question",
+        options_key: str = "options",
+        answer_key: str = "answer",
+        prompt_fn: Optional[Callable[[Dict], str]] = None,
+        answer_cue: str = "\n\nAnswer:",
+        label_fn: Optional[Callable[[str, str, Dict], int]] = None,
+        top_k: Optional[int] = None,
+    ) -> FitGridResult:
+        """Extract live-path CETT rows once, then fit a parallel L1 C-grid (#84)."""
+        c_values = _validate_l1_c_values(l1_c_values)
+        n_jobs = _validate_grid_jobs(n_jobs)
+        artifact = self.extract_features(
+            samples,
+            question_key=question_key,
+            options_key=options_key,
+            answer_key=answer_key,
+            prompt_fn=prompt_fn,
+            answer_cue=answer_cue,
+            label_fn=label_fn,
+        )
+        return self.fit_on_features_grid(
+            artifact,
+            c_values,
+            n_jobs=n_jobs,
+            options_key=options_key,
+            top_k=top_k,
+        )
 
     def fit(
         self,
@@ -1240,12 +1730,18 @@ class HProbes:
 
         cett_ans, cett_other, labels_ans, labels_other = [], [], [], []
         valid_prompts, valid_gt = [], []
-        per_sample, skipped = [], 0
+        per_sample, valid_samples, skipped = [], [], 0
 
-        def _record_features(full_text, is_correct, vec_ans, vec_other):
+        def _record_features(full_text, is_correct, vec_ans, vec_other, raw_sample):
             valid_prompts.append(full_text)
             valid_gt.append("correct" if is_correct else "incorrect")
             per_sample.append({"is_correct": is_correct})
+            # Keep the original sample fields for causal validation in the
+            # split extract -> fit -> validate workflow. Drop the per-run
+            # response/judge lists to avoid bloating the cached artifact.
+            valid_samples.append(
+                {k: v for k, v in raw_sample.items() if k not in ("_responses", "_judges")}
+            )
 
             ans = np.nan_to_num(vec_ans.numpy().astype(np.float32))
             cett_ans.append(ans)
@@ -1262,7 +1758,7 @@ class HProbes:
             orig_padding_side = self.tokenizer.padding_side
             self.tokenizer.padding_side = "right"
 
-        pending = []  # (full_text, (span_start, span_end), is_correct)
+        pending = []  # (full_text, (span_start, span_end), is_correct, raw_sample)
 
         for sample in tqdm(samples, desc="CETT extraction (responses)"):
             raw_label = sample.get(label_key)
@@ -1321,7 +1817,7 @@ class HProbes:
                 skipped += 1
                 continue
 
-            pending.append((full_text, (span_start, span_end), is_correct))
+            pending.append((full_text, (span_start, span_end), is_correct, sample))
 
             if self.batch_size > 1 and len(pending) >= self.batch_size:
                 batch = pending
@@ -1343,8 +1839,8 @@ class HProbes:
                     logging.warning(f"Error: {e}")
                     skipped += len(batch)
                     continue
-                for i, (full_text, _span, is_correct) in enumerate(batch):
-                    _record_features(full_text, is_correct, vec_ans_m[i], vec_oth_m[i])
+                for i, (full_text, _span, is_correct, raw_sample) in enumerate(batch):
+                    _record_features(full_text, is_correct, vec_ans_m[i], vec_oth_m[i], raw_sample)
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
@@ -1369,12 +1865,14 @@ class HProbes:
                     logging.warning(f"Error: {e}")
                     skipped += len(pending)
                 else:
-                    for i, (full_text, _span, is_correct) in enumerate(pending):
-                        _record_features(full_text, is_correct, vec_ans_m[i], vec_oth_m[i])
+                    for i, (full_text, _span, is_correct, raw_sample) in enumerate(pending):
+                        _record_features(
+                            full_text, is_correct, vec_ans_m[i], vec_oth_m[i], raw_sample
+                        )
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
         else:
-            for full_text, span, is_correct in pending:
+            for full_text, span, is_correct, raw_sample in pending:
                 span_start, span_end = span
                 try:
                     vec_ans, vec_other = forward_cett_dual_span(
@@ -1390,7 +1888,7 @@ class HProbes:
                     logging.warning(f"Error: {e}")
                     skipped += 1
                     continue
-                _record_features(full_text, is_correct, vec_ans, vec_other)
+                _record_features(full_text, is_correct, vec_ans, vec_other, raw_sample)
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
@@ -1412,8 +1910,8 @@ class HProbes:
             ground_truth=list(valid_gt),
             per_sample=list(per_sample),
             samples=[
-                {"prompt": p, "label": g, **s}
-                for p, g, s in zip(valid_prompts, valid_gt, per_sample)
+                {**sample, "prompt": p, "label": g, **ps}
+                for p, g, ps, sample in zip(valid_prompts, valid_gt, per_sample, valid_samples)
             ],
             welford_n=int(self._welford_n),
             welford_mean=np.array(self._welford_mean),
@@ -1452,10 +1950,12 @@ class HProbes:
         artifact.validate()
         if artifact.meta.get("mode") != "dual-span":
             raise ValueError("fit_on_response_features requires dual-span rows")
+        validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
         valid_prompts = artifact.prompts
         valid_gt = artifact.ground_truth
         per_sample = artifact.per_sample
+        valid_samples = artifact.samples
         row_to_sample = artifact.row_to_sample
 
         override = self.top_k if top_k is None else top_k
@@ -1492,7 +1992,7 @@ class HProbes:
             resolved_top_k = min(resolved, self._n_features) if resolved > 0 else self._n_features
 
         # Variance pre-selection
-        feature_var = self._welford_M2 / max(self._welford_n - 1, 1)
+        feature_var = artifact.variance()
         self._top_k_idx = np.argsort(feature_var)[-resolved_top_k:]
 
         X = artifact.rows[:, self._top_k_idx]
@@ -1518,6 +2018,22 @@ class HProbes:
         self._X_val, self._y_val = X_val, y_val
         self._val_prompts = [valid_prompts[i] for i in val_s]
         self._val_gt = [valid_gt[i] for i in val_s]
+        self._val_samples = [valid_samples[i] for i in val_s]
+        # Open-ended causal validation samples from all consistent samples
+        # (matching the monolithic `hprobes run` workflow), not just the
+        # 80/20 fit/score validation split.
+        self._val_response_samples = [
+            {k: v for k, v in s.items() if k not in ("_responses", "_judges")}
+            for s in valid_samples
+        ]
+        self._open_answer = artifact.meta.get("open_answer")
+        self._answer_key = artifact.meta.get("answer_key", self._answer_key)
+        self._use_chat_template = bool(artifact.meta.get("chat_template", self._use_chat_template))
+        if artifact.meta.get("max_new_tokens") is not None:
+            self.readout_max_new_tokens = int(artifact.meta["max_new_tokens"])
+        if artifact.meta.get("causal_max_new_tokens") is not None:
+            self._causal_max_new_tokens = int(artifact.meta["causal_max_new_tokens"])
+        self._options_key = artifact.meta.get("options_key", self._options_key)
         # Evaluation protocol: answer-token rows only (strip non-answer controls)
         ans_count = int(artifact.meta["n_answer_rows"])
         self._val_is_answer = np.array([idx < ans_count for idx in val_rows])
@@ -1552,14 +2068,9 @@ class HProbes:
             )
         n_classes = len(np.unique(y_train))
         if n_classes < 2:
-            self.h_neurons_, self.n_neurons_, self.neuron_ratio_ = [], 0, 0.0
-            self.layer_distribution_ = {}
-            self.is_fitted_ = True
-            self._clf = None
-            self._X_val, self._y_val = np.array([]), np.array([])
-            print("[hprobes] Single-class training data — no H-Neurons found.")
+            self._mark_single_class()
             return self
-        self._clf, solver_used = _fit_logistic(
+        clf, solver_used = _fit_logistic(
             X_train,
             y_train,
             solver_used,
@@ -1568,48 +2079,32 @@ class HProbes:
             max_iter=1000,
             random_state=self.seed,
         )
-        self.solver_ = solver_used
-
-        coef = self._clf.coef_[0]
-        selected = np.where(coef > 0)[0]
-
-        self.h_neurons_ = []
-        for sel_idx in selected:
-            flat_idx = int(self._top_k_idx[sel_idx])
-            mapped = self._flat_to_layer_neuron(flat_idx)
-            if mapped is not None:
-                self.h_neurons_.append(mapped)
-
-        self.n_neurons_ = len(self.h_neurons_)
-        self.neuron_ratio_ = self.n_neurons_ / self._n_features * 1000
-        self.layer_distribution_ = {}
-        for li, _ in self.h_neurons_:
-            self.layer_distribution_[li] = self.layer_distribution_.get(li, 0) + 1
-        self.is_fitted_ = True
-
-        if self.check_l2 and self.n_neurons_ > 0:
-            self._l2_results_ = _run_l2_check(
-                selected, X_train, y_train, self.l1_C, self.seed, solver=self.solver_ or "liblinear"
-            )
-        if self.stability and self.n_neurons_ > 0:
-            self._stability_results_ = _run_stability_check(
-                X_train,
-                y_train,
-                self.l1_C,
-                n_runs=5,
-                base_seed=self.seed,
-                solver=self.solver_ or "liblinear",
-                n_jobs=self.stability_n_jobs,
-            )
-        if self.correlation and self.n_neurons_ > 0:
-            self._correlation_results_ = _run_correlation_check(selected, X_train)
-
-        print(f"[hprobes] H-Neurons: {self.n_neurons_}  |  Ratio: {self.neuron_ratio_:.3f}‰")
-        if self.layer_distribution_:
-            top = sorted(self.layer_distribution_.items(), key=lambda x: x[1], reverse=True)[:5]
-            print(f"[hprobes] Top layers: {top}")
-
+        self._apply_l1_result(clf, solver_used, X_train, y_train)
         return self
+
+    def fit_on_response_features_grid(
+        self,
+        artifact: CETTRows,
+        l1_c_values,
+        n_jobs: int = 1,
+        top_k: Optional[int] = None,
+    ) -> FitGridResult:
+        """Fit cached dual-span response rows for several L1 C values (#84)."""
+        c_values = _validate_l1_c_values(l1_c_values)
+        n_jobs = _validate_grid_jobs(n_jobs)
+        artifact.validate()
+        if artifact.meta.get("mode") != "dual-span":
+            raise ValueError("fit_on_response_features_grid requires dual-span rows")
+        validate_fit_metadata(artifact)
+        base = copy.copy(self)
+        prep = base._prepare_artifact_for_grid(
+            artifact,
+            mode="dual-span",
+            top_k=top_k,
+            n_jobs=n_jobs,
+            n_tasks=len(c_values),
+        )
+        return base._fit_grid_from_prepared(prep, c_values, n_jobs)
 
     def fit_moe(
         self,
@@ -2225,6 +2720,31 @@ class HProbes:
         )
         return self.fit_on_response_features(artifact)
 
+    def fit_from_responses_grid(
+        self,
+        samples: List[Dict],
+        l1_c_values,
+        n_jobs: int = 1,
+        question_key: str = "question",
+        response_key: str = "response",
+        answer_tokens_key: str = "answer_tokens",
+        label_key: str = "judge",
+        aggregation: str = "mean",
+        top_k: Optional[int] = None,
+    ) -> FitGridResult:
+        """Extract dual-span response rows once, then fit an L1 C-grid (#84)."""
+        c_values = _validate_l1_c_values(l1_c_values)
+        n_jobs = _validate_grid_jobs(n_jobs)
+        artifact = self.extract_features_from_responses(
+            samples,
+            question_key=question_key,
+            response_key=response_key,
+            answer_tokens_key=answer_tokens_key,
+            label_key=label_key,
+            aggregation=aggregation,
+        )
+        return self.fit_on_response_features_grid(artifact, c_values, n_jobs=n_jobs, top_k=top_k)
+
     def score(self) -> Dict:
         """Evaluate probe AUROC and random neuron baseline on the held-out val split.
 
@@ -2499,9 +3019,10 @@ class HProbes:
 
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
+        base = _artifact_base(p)
 
         # Ensure .json extension
-        json_path = p.with_suffix(".json")
+        json_path = base.with_name(base.name + ".json")
 
         # Extract model metadata for comparison
         model_name = None
@@ -2542,6 +3063,12 @@ class HProbes:
             out["correlation"] = self._correlation_results_
         if self._cluster_info_ is not None:
             out["cluster"] = self._cluster_info_
+        if self._val_samples:
+            out["val_samples"] = self._val_samples
+            out["val_prompts"] = self._val_prompts
+            out["val_gt"] = self._val_gt
+        if self._val_response_samples:
+            out["val_response_samples"] = self._val_response_samples
 
         out["config"] = {
             "h_neurons": self.h_neurons_,
@@ -2563,10 +3090,16 @@ class HProbes:
             "solver": self.solver,
             "solver_used": self.solver_,
             "clf_classes": self._clf.classes_.tolist() if hasattr(self._clf, "classes_") else [],
+            "open_answer": self._open_answer,
+            "answer_key": self._answer_key,
+            "use_chat_template": self._use_chat_template,
+            "readout_max_new_tokens": self.readout_max_new_tokens,
+            "causal_max_new_tokens": self._causal_max_new_tokens,
+            "options_key": self._options_key,
         }
 
         if self.save_predictions and self._predictions_:
-            out["predictions_file"] = p.with_suffix(".predictions.jsonl").name
+            out["predictions_file"] = base.name + ".predictions.jsonl"
 
         class _NumpyEncoder(json.JSONEncoder):
             def default(self, obj):
@@ -2583,7 +3116,7 @@ class HProbes:
         json_path.write_text(json.dumps(out, indent=2, cls=_NumpyEncoder))
 
         if self.save_predictions and self._predictions_:
-            predictions_path = json_path.with_suffix(".predictions.jsonl")
+            predictions_path = base.with_name(base.name + ".predictions.jsonl")
             with open(predictions_path, "w") as fh:
                 for record in self._predictions_:
                     fh.write(json.dumps(record, cls=_NumpyEncoder) + "\n")
@@ -2609,7 +3142,7 @@ class HProbes:
         if self._y_val is not None and len(self._y_val) > 0:
             tensors["y_val"] = torch.tensor(self._y_val)
 
-        sf_path = p.with_suffix(".safetensors")
+        sf_path = base.with_name(base.name + ".safetensors")
         save_file(tensors, sf_path)
 
         return json_path
@@ -2635,8 +3168,9 @@ class HProbes:
         -------
         HProbes instance ready for score_on() or causal_validate().
         """
-        sf_path = Path(path).with_suffix(".safetensors")
-        json_path = Path(path).with_suffix(".json")
+        base = _artifact_base(path)
+        sf_path = base.with_name(base.name + ".safetensors")
+        json_path = base.with_name(base.name + ".json")
 
         if not sf_path.exists() or not json_path.exists():
             raise FileNotFoundError(f"Saved probe missing .safetensors or .json at {path}")
@@ -2704,6 +3238,20 @@ class HProbes:
         total = probe._n_features if probe._n_features > 0 else 1
         probe.neuron_ratio_ = (probe.n_neurons_ / total) * 1000
         probe._letter_ids = probe._get_letter_ids()
+        probe._open_answer = config.get("open_answer")
+        probe._answer_key = config.get("answer_key", probe._answer_key)
+        probe._use_chat_template = bool(config.get("use_chat_template", False))
+        probe._options_key = config.get("options_key", probe._options_key)
+        probe.readout = config.get("readout", probe.readout)
+        probe.readout_max_new_tokens = int(
+            config.get("readout_max_new_tokens", probe.readout_max_new_tokens)
+        )
+        if config.get("causal_max_new_tokens") is not None:
+            probe._causal_max_new_tokens = int(config["causal_max_new_tokens"])
+        probe._val_samples = list(metadata.get("val_samples", []))
+        probe._val_prompts = list(metadata.get("val_prompts", []))
+        probe._val_gt = list(metadata.get("val_gt", []))
+        probe._val_response_samples = list(metadata.get("val_response_samples", []))
         probe.is_fitted_ = True
 
         return probe

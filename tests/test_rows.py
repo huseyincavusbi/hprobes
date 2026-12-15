@@ -131,3 +131,74 @@ def test_save_load_round_trip(tmp_path):
     assert back.samples == art.samples
     assert back.meta == art.meta
     np.testing.assert_allclose(back.variance(), art.variance(), rtol=1e-9)
+
+
+def _fit_meta_artifact(meta_overrides=None):
+    n = 4
+    art = _toy_rows(n_rows=2 * n, n_feat=8)
+    art.meta = {
+        "mode": "dual-span",
+        "layers": [0, 1],
+        "layer_dims": {"0": 4, "1": 4},
+        "n_features": 8,
+        "n_answer_rows": n,
+        "config": {},
+    }
+    if meta_overrides:
+        for key, value in meta_overrides.items():
+            if value is None:
+                art.meta.pop(key, None)
+            else:
+                art.meta[key] = value
+    return art
+
+
+def test_validate_fit_metadata_accepts_consistent_artifact():
+    from hprobes.rows import validate_fit_metadata
+
+    validate_fit_metadata(_fit_meta_artifact())
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"layers": None}, "missing layers"),
+        ({"mode": "weird"}, "unsupported artifact mode"),
+        ({"n_features": 7}, "n_features"),
+        ({"layer_dims": {"0": 4}}, "layer_dims|disagree|n_features"),
+        ({"n_answer_rows": 3}, "two rows per sample"),
+        ({"n_answer_rows": None}, "n_answer_rows"),
+    ],
+)
+def test_validate_fit_metadata_rejects_incompatible(overrides, match):
+    from hprobes.rows import validate_fit_metadata
+
+    with pytest.raises(ValueError, match=match):
+        validate_fit_metadata(_fit_meta_artifact(overrides))
+
+
+def test_load_rows_rejects_missing_files(tmp_path):
+    from hprobes.rows import load_rows, save_rows
+
+    save_rows(_toy_rows(), str(tmp_path / "rows"))
+    (tmp_path / "rows.npz").unlink()
+    with pytest.raises(FileNotFoundError, match="missing"):
+        load_rows(str(tmp_path / "rows"))
+
+
+def test_load_rows_rejects_corrupt_json(tmp_path):
+    from hprobes.rows import load_rows, save_rows
+
+    save_rows(_toy_rows(), str(tmp_path / "rows"))
+    (tmp_path / "rows.json").write_text("{not json")
+    with pytest.raises(ValueError, match="corrupt"):
+        load_rows(str(tmp_path / "rows"))
+
+
+def test_load_rows_rejects_corrupt_npz(tmp_path):
+    from hprobes.rows import load_rows, save_rows
+
+    save_rows(_toy_rows(), str(tmp_path / "rows"))
+    (tmp_path / "rows.npz").write_bytes(b"not an npz")
+    with pytest.raises(ValueError, match="corrupt"):
+        load_rows(str(tmp_path / "rows"))
