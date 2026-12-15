@@ -542,28 +542,36 @@ def _run_stability_check(
     """Bootstrap stability: refit L1 on bootstrapped versions of X_train, compare neurons.
 
     Returns dict with neuron consistency, Jaccard similarities, and per-run counts.
-    Bootstrap fits run in parallel via joblib; each run is independently seeded
-    (``base_seed + offset``) and results reassemble in order, so the outcome is
-    identical for any ``n_jobs``.
+    Bootstrap fits use the same effective solver as the main fit (with the
+    existing ``_fit_logistic`` OverflowError fallback) and run in parallel via
+    joblib; each run is independently seeded (``base_seed + offset``) and
+    results reassemble in order, so the outcome is identical for any
+    ``n_jobs``.
     """
     from joblib import Parallel, delayed
 
     n_samples = X_train.shape[0]
+    requested_solver = "liblinear" if solver is None else solver
+    if requested_solver == "auto":
+        effective_solver = _resolve_solver("auto", _liblinear_units(X_train))
+    else:
+        effective_solver = requested_solver
 
-    def _fit_one(seed_offset: int) -> set:
-        clf = LogisticRegression(
-            solver="liblinear",
+    def _fit_one(seed_offset: int):
+        idx = np.random.RandomState(base_seed + seed_offset).choice(
+            n_samples, size=n_samples, replace=True
+        )
+        Xb, yb = X_train[idx], y_train[idx]
+        clf, fit_solver = _fit_logistic(
+            Xb,
+            yb,
+            effective_solver,
             l1_ratio=1,
             C=l1_C,
             max_iter=1000,
             random_state=base_seed + seed_offset + 1,
         )
-        idx = np.random.RandomState(base_seed + seed_offset).choice(
-            n_samples, size=n_samples, replace=True
-        )
-        Xb, yb = X_train[idx], y_train[idx]
-        clf.fit(Xb, yb)
-        return set(int(j) for j in np.where(clf.coef_[0] > 0)[0])
+        return set(int(j) for j in np.where(clf.coef_[0] > 0)[0]), fit_solver
 
     n_jobs_resolved = _resolve_stability_jobs(n_jobs, X_train.shape[0], X_train.shape[1], n_runs)
     if n_jobs is not None:
@@ -587,9 +595,9 @@ def _run_stability_check(
                     f"[hprobes] warning: stability_n_jobs={n_jobs} exceeds the calibrated "
                     f"RAM budget (~{safe_jobs} jobs at this matrix size); swap/OOM risk"
                 )
-    neuron_sets = Parallel(n_jobs=n_jobs_resolved, verbose=0)(
-        delayed(_fit_one)(i) for i in range(n_runs)
-    )
+    fits = Parallel(n_jobs=n_jobs_resolved, verbose=0)(delayed(_fit_one)(i) for i in range(n_runs))
+    neuron_sets = [neuron_set for neuron_set, _ in fits]
+    solvers_used = [fit_solver for _, fit_solver in fits]
 
     n_neurons_per_run = [len(s) for s in neuron_sets]
 
@@ -604,8 +612,13 @@ def _run_stability_check(
             union = len(a | b)
             jaccards.append(len(a & b) / union if union > 0 else 0.0)
 
+    unique_solvers = sorted(set(solvers_used))
+    solver_used = unique_solvers[0] if len(unique_solvers) == 1 else "mixed"
     return {
         "n_runs": n_runs,
+        "solver": effective_solver,
+        "solver_used": solver_used,
+        "solvers_used_per_run": solvers_used,
         "neurons_per_run": n_neurons_per_run,
         "neurons_consistent_all_runs": len(intersection_all),
         "jaccard_min": float(np.min(jaccards)) if jaccards else 0.0,
