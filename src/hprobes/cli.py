@@ -192,23 +192,29 @@ def _uses_mps(device: str) -> bool:
 
 
 def _resolve_4bit_device(device: str) -> str:
-    """Resolve/validate a CUDA device for bitsandbytes 4-bit loading."""
+    """Resolve/validate a bitsandbytes-supported device for 4-bit loading."""
     import torch
 
     device_str = str(device or "auto")
-    if device_str in ("cpu", "mps") or device_str.startswith("mps"):
-        raise ValueError(
-            f"--load-in-4bit requires a CUDA device, got {device_str!r}; CPU/MPS are not supported."
-        )
-    if not torch.cuda.is_available():
-        raise ValueError(
-            "--load-in-4bit requires a CUDA GPU, but torch.cuda.is_available() is False."
-        )
-    if device_str in ("auto", "cuda"):
-        return "cuda"
-    if not device_str.startswith("cuda"):
-        raise ValueError(f"--load-in-4bit supports only CUDA devices, got {device_str!r}.")
-    return device_str
+    if device_str == "auto":
+        if torch.cuda.is_available():
+            return "cuda"
+        if _uses_mps("auto"):
+            return "mps"
+        return "cpu"
+    if device_str == "cuda" or device_str.startswith("cuda:"):
+        if not torch.cuda.is_available():
+            raise ValueError(
+                f"--load-in-4bit requested {device_str!r}, but torch.cuda.is_available() is False."
+            )
+        return device_str
+    if device_str == "mps" or device_str.startswith("mps:"):
+        if not _uses_mps("auto"):
+            raise ValueError(f"--load-in-4bit requested {device_str!r}, but MPS is not available.")
+        return device_str
+    if device_str == "cpu":
+        return "cpu"
+    raise ValueError(f"--load-in-4bit supports cpu, mps, or cuda devices, got {device_str!r}.")
 
 
 def _require_bitsandbytes():
@@ -224,9 +230,13 @@ def _require_bitsandbytes():
 def _resolve_4bit_compute_dtype(requested: str) -> str:
     import torch
 
-    if requested == "auto":
+    if requested != "auto":
+        return requested
+    if torch.cuda.is_available():
         return "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
-    return requested
+    if _uses_mps("auto"):
+        return "float16"
+    return "bfloat16"
 
 
 def _build_4bit_config(args):

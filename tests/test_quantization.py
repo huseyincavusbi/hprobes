@@ -129,35 +129,64 @@ class TestQuantizedCLIArgs:
 
 
 class TestQuantizedLoaderValidation:
-    def test_rejects_cpu_and_mps_devices(self):
-        from hprobes import cli
-
-        for device in ("cpu", "mps"):
-            with pytest.raises(ValueError, match="CUDA"):
-                cli._resolve_4bit_device(device)
-
-    def test_requires_cuda_available(self, monkeypatch):
-        from hprobes import cli
-
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-        with pytest.raises(ValueError, match="CUDA GPU"):
-            cli._resolve_4bit_device("auto")
-
-    def test_resolves_cuda_devices(self, monkeypatch):
+    def test_resolve_auto_prefers_cuda(self, monkeypatch):
         from hprobes import cli
 
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(cli, "_uses_mps", lambda device: True)
         assert cli._resolve_4bit_device("auto") == "cuda"
+
+    def test_resolve_auto_mps_when_no_cuda(self, monkeypatch):
+        from hprobes import cli
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(cli, "_uses_mps", lambda device: True)
+        assert cli._resolve_4bit_device("auto") == "mps"
+
+    def test_resolve_auto_cpu_fallback(self, monkeypatch):
+        from hprobes import cli
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(cli, "_uses_mps", lambda device: False)
+        assert cli._resolve_4bit_device("auto") == "cpu"
+
+    def test_explicit_devices(self, monkeypatch):
+        from hprobes import cli
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(cli, "_uses_mps", lambda device: True)
+        assert cli._resolve_4bit_device("cpu") == "cpu"
+        assert cli._resolve_4bit_device("mps") == "mps"
         assert cli._resolve_4bit_device("cuda") == "cuda"
         assert cli._resolve_4bit_device("cuda:1") == "cuda:1"
+
+    def test_explicit_cuda_unavailable_rejected(self, monkeypatch):
+        from hprobes import cli
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        with pytest.raises(ValueError, match="torch.cuda.is_available"):
+            cli._resolve_4bit_device("cuda")
+
+    def test_explicit_mps_unavailable_rejected(self, monkeypatch):
+        from hprobes import cli
+
+        monkeypatch.setattr(cli, "_uses_mps", lambda device: False)
+        with pytest.raises(ValueError, match="MPS is not available"):
+            cli._resolve_4bit_device("mps")
 
     def test_compute_dtype_auto(self, monkeypatch):
         from hprobes import cli
 
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
         assert cli._resolve_4bit_compute_dtype("auto") == "bfloat16"
         monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
         assert cli._resolve_4bit_compute_dtype("auto") == "float16"
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(cli, "_uses_mps", lambda device: True)
+        assert cli._resolve_4bit_compute_dtype("auto") == "float16"
+        monkeypatch.setattr(cli, "_uses_mps", lambda device: False)
+        assert cli._resolve_4bit_compute_dtype("auto") == "bfloat16"
         assert cli._resolve_4bit_compute_dtype("bfloat16") == "bfloat16"
 
     def test_dtype_conflict_rejected_before_loading(self, monkeypatch):
