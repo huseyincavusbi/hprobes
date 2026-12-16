@@ -2431,13 +2431,14 @@ def _add_common_probe_args(p):
     )
     p.add_argument(
         "--solver",
-        choices=["auto", "liblinear", "saga"],
+        choices=["auto", "liblinear", "saga", "newton-cd"],
         default="auto",
         dest="solver",
         help=(
             "L1 fit solver. 'auto' keeps liblinear and falls back to saga only when "
             "the matrix exceeds liblinear's int32 element ceiling; 'saga' forces the "
-            "fallback (approx-equal, not bit-identical; record it in comparisons) "
+            "fallback; 'newton-cd' uses scikit-learn>=1.10's Newton coordinate-descent "
+            "solver (approx-equal, not bit-identical; record it in comparisons) "
             "(default: auto)"
         ),
     )
@@ -2786,10 +2787,10 @@ def main() -> None:
     fit_p.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     fit_p.add_argument(
         "--solver",
-        choices=["auto", "liblinear", "saga"],
+        choices=["auto", "liblinear", "saga", "newton-cd"],
         default="auto",
         dest="solver",
-        help="L1 fit solver (default: auto)",
+        help="L1 fit solver: auto, liblinear, saga, newton-cd (default: auto)",
     )
     fit_p.add_argument(
         "--no-predictions",

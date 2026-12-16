@@ -247,17 +247,17 @@ def _resolve_solver(mode: str, units: int) -> str:
 def _fit_logistic(X, y, solver: str, **kwargs):
     """Fit LogisticRegression with a one-shot OverflowError fallback (#47).
 
-    ``solver`` arrives pre-resolved ("liblinear" or "saga"). If liblinear
-    still overflows (element-count cast inside sklearn), retry once with
-    saga and report; an OverflowError under saga propagates. Returns
-    ``(clf, solver_used)``.
+    ``solver`` arrives pre-resolved ("liblinear", "saga", or "newton-cd"). If
+    liblinear overflows (element-count cast inside sklearn), retry once with
+    saga and report; an OverflowError under any other explicit solver
+    propagates. Returns ``(clf, solver_used)``.
     """
     try:
         clf = LogisticRegression(solver=solver, **kwargs)
         clf.fit(X, y)
         return clf, solver
     except OverflowError as e:
-        if solver == "saga":
+        if solver != "liblinear":
             raise
         print(f"[hprobes] liblinear overflow ({e}) -- retrying with 'saga' (#47)")
         clf = LogisticRegression(solver="saga", **kwargs)
@@ -832,8 +832,10 @@ class HProbes:
         self.correlation = correlation
         self.cluster = cluster
         self.strict_memory = strict_memory
-        if solver not in ("auto", "liblinear", "saga"):
-            raise ValueError(f"solver must be 'auto', 'liblinear' or 'saga', got {solver!r}")
+        if solver not in ("auto", "liblinear", "saga", "newton-cd"):
+            raise ValueError(
+                f"solver must be 'auto', 'liblinear', 'saga' or 'newton-cd', got {solver!r}"
+            )
         self.solver = solver
         self.solver_: Optional[str] = None
         self.stability_n_jobs = stability_n_jobs
