@@ -247,17 +247,17 @@ def _resolve_solver(mode: str, units: int) -> str:
 def _fit_logistic(X, y, solver: str, **kwargs):
     """Fit LogisticRegression with a one-shot OverflowError fallback (#47).
 
-    ``solver`` arrives pre-resolved ("liblinear" or "saga"). If liblinear
-    still overflows (element-count cast inside sklearn), retry once with
-    saga and report; an OverflowError under saga propagates. Returns
-    ``(clf, solver_used)``.
+    ``solver`` arrives pre-resolved ("liblinear", "saga", or "newton-cd"). If
+    liblinear overflows (element-count cast inside sklearn), retry once with
+    saga and report; an OverflowError under any other explicit solver
+    propagates. Returns ``(clf, solver_used)``.
     """
     try:
         clf = LogisticRegression(solver=solver, **kwargs)
         clf.fit(X, y)
         return clf, solver
     except OverflowError as e:
-        if solver == "saga":
+        if solver != "liblinear":
             raise
         print(f"[hprobes] liblinear overflow ({e}) -- retrying with 'saga' (#47)")
         clf = LogisticRegression(solver="saga", **kwargs)
@@ -328,7 +328,7 @@ def _fit_l1_grid_worker(X_train, y_train, C, solver, seed):
                 y_train,
                 solver,
                 l1_ratio=1,
-                C=C,
+                alpha=1.0 / C,
                 max_iter=1000,
                 random_state=seed,
             )
@@ -338,7 +338,7 @@ def _fit_l1_grid_worker(X_train, y_train, C, solver, seed):
             y_train,
             solver,
             l1_ratio=1,
-            C=C,
+            alpha=1.0 / C,
             max_iter=1000,
             random_state=seed,
         )
@@ -491,7 +491,7 @@ def _run_l2_check(
         y_train,
         solver,
         l1_ratio=0,
-        C=l1_C,
+        alpha=1.0 / l1_C,
         max_iter=1000,
         random_state=seed,
     )
@@ -567,7 +567,7 @@ def _run_stability_check(
             yb,
             effective_solver,
             l1_ratio=1,
-            C=l1_C,
+            alpha=1.0 / l1_C,
             max_iter=1000,
             random_state=base_seed + seed_offset + 1,
         )
@@ -832,8 +832,10 @@ class HProbes:
         self.correlation = correlation
         self.cluster = cluster
         self.strict_memory = strict_memory
-        if solver not in ("auto", "liblinear", "saga"):
-            raise ValueError(f"solver must be 'auto', 'liblinear' or 'saga', got {solver!r}")
+        if solver not in ("auto", "liblinear", "saga", "newton-cd"):
+            raise ValueError(
+                f"solver must be 'auto', 'liblinear', 'saga' or 'newton-cd', got {solver!r}"
+            )
         self.solver = solver
         self.solver_: Optional[str] = None
         self.stability_n_jobs = stability_n_jobs
@@ -1568,7 +1570,7 @@ class HProbes:
             y_train,
             solver_used,
             l1_ratio=1,
-            C=self.l1_C,
+            alpha=1.0 / self.l1_C,
             max_iter=1000,
             random_state=self.seed,
         )
@@ -2101,7 +2103,7 @@ class HProbes:
             y_train,
             solver_used,
             l1_ratio=1,
-            C=self.l1_C,
+            alpha=1.0 / self.l1_C,
             max_iter=1000,
             random_state=self.seed,
         )
@@ -2828,7 +2830,7 @@ class HProbes:
             clf_rand = LogisticRegression(
                 solver=self.solver_ or "liblinear",
                 l1_ratio=1,
-                C=self.l1_C,
+                alpha=1.0 / self.l1_C,
                 max_iter=1000,
                 random_state=self.seed,
             )
@@ -3227,7 +3229,7 @@ class HProbes:
         probe._clf = LogisticRegression(
             solver=config.get("solver_used") or "liblinear",
             l1_ratio=1,
-            C=config["l1_C"],
+            alpha=1.0 / config["l1_C"],
             max_iter=1000,
         )
         probe.solver_ = config.get("solver_used")
@@ -3436,7 +3438,7 @@ class HProbes:
             clf_rand = LogisticRegression(
                 solver=self.solver_ or "liblinear",
                 l1_ratio=1,
-                C=self.l1_C,
+                alpha=1.0 / self.l1_C,
                 max_iter=1000,
                 random_state=self.seed,
             )
@@ -3693,7 +3695,7 @@ class HProbes:
             clf_rand = LogisticRegression(
                 solver=self.solver_ or "liblinear",
                 l1_ratio=1,
-                C=self.l1_C,
+                alpha=1.0 / self.l1_C,
                 max_iter=1000,
                 random_state=self.seed,
             )

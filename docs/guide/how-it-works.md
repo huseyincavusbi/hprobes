@@ -54,7 +54,7 @@ For each MCQ sample, the model predicts an answer letter by reading logits at th
 
 1. **Variance pre-selection**: Top 5,000 features by variance (Welford's online algorithm)
 2. **Standardization**: Zero-mean, unit-variance normalization
-3. **L1 logistic regression**: `LogisticRegression(solver="liblinear", l1_ratio=1, C=l1_C, class_weight="balanced")`
+3. **L1 logistic regression**: `LogisticRegression(solver=..., l1_ratio=1, alpha=1/l1_C, max_iter=1000)` — the public `l1_C` API is translated to scikit-learn >= 1.10's `alpha = 1/C` parameterization.
 4. **H-Neuron extraction**: Neurons with positive coefficients in the trained classifier
 
 The `l1_C` parameter controls sparsity — lower values yield fewer, more confident H-Neurons.
@@ -78,6 +78,10 @@ to `saga` — the only other L1-capable solver — only when the ceiling would b
 exceeded; below it, behavior stays byte-identical (liblinear). A residual
 `OverflowError` under `auto` triggers one logged retry with `saga`. Explicit
 `solver="saga"` is also available, e.g. to run a whole grid single-solver.
+Explicit `solver="newton-cd"` opts into scikit-learn >= 1.10's Newton
+coordinate-descent L1 solver (the recommended replacement for deprecated
+liblinear; currently opt-in — `auto` behavior is unchanged). Use one solver
+consistently within a comparison and record `config.solver_used`.
 
 **Sparsity/result caveats** (measured on GPT-2 + MedQA and ESM-2 650M masked
 residues): at equal `C`, saga recovers ~99% of liblinear's selected neurons but
