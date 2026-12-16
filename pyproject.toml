@@ -24,7 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-quant = ["bitsandbytes>=0.45.0"]
+quant = ["bitsandbytes>=0.50.0"]
 
 [project.urls]
 Homepage = "https://github.com/huseyincavusbi/hprobes"

@@ -696,7 +696,7 @@ docs = [
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = ">=1.0" },
-    { name = "bitsandbytes", marker = "extra == 'quant'", specifier = ">=0.45.0" },
+    { name = "bitsandbytes", marker = "extra == 'quant'", specifier = ">=0.50.0" },
     { name = "datasets", specifier = ">=4.8.5" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "pyarrow", specifier = ">=14.0" },
