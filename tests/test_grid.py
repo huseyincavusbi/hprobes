@@ -145,6 +145,12 @@ class TestLiveGridEquivalence:
         np.testing.assert_array_equal(result2[0]._X_train_cache, cache_before)
         np.testing.assert_array_equal(art.rows, before)
 
+    def test_newton_cd_grid_records_solver(self):
+        art = _artifact("live")
+        result = HProbes(None, None, solver="newton-cd").fit_on_features_grid(art, [0.5], n_jobs=1)
+        assert result[0].solver_ == "newton-cd"
+        assert result.summary["results"][0]["solver_used"] == "newton-cd"
+
 
 class TestResponseGridEquivalence:
     def test_matches_sequential_single_c(self):

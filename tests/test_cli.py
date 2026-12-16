@@ -920,6 +920,13 @@ class TestRunCommand:
         )
         assert args["chat_template"] is True
 
+    def test_solver_newton_cd_accepted(self, monkeypatch):
+        args = self._parse(
+            monkeypatch,
+            ["run", "--model", "m", "--data", "d.jsonl", "--solver", "newton-cd"],
+        )
+        assert args["solver"] == "newton-cd"
+
 
 class TestStageCommands:
     @staticmethod
@@ -1000,6 +1007,14 @@ class TestStageCommands:
         assert args["stability_n_jobs"] == "auto"
         assert args["correlation"] is True
         assert args["check_l2"] is True
+
+    def test_fit_solver_newton_cd_accepted(self, monkeypatch):
+        args = self._parse(
+            monkeypatch,
+            "cmd_fit",
+            ["fit", "--features", "f", "--output", "o", "--solver", "newton-cd"],
+        )
+        assert args["solver"] == "newton-cd"
 
     def test_validate_parses(self, monkeypatch):
         args = self._parse(

@@ -1295,7 +1295,8 @@ class TestSolverFallback:
         assert calls == ["liblinear", "saga"]
         assert used == "saga"
 
-    def test_fit_logistic_propagates_saga_overflow(self, monkeypatch):
+    @pytest.mark.parametrize("solver", ["saga", "newton-cd"])
+    def test_fit_logistic_propagates_explicit_solver_overflow(self, monkeypatch, solver):
         import hprobes.probe as probe_mod
         from hprobes.probe import _fit_logistic
 
@@ -1308,11 +1309,16 @@ class TestSolverFallback:
 
         monkeypatch.setattr(probe_mod, "LogisticRegression", AlwaysOverflow)
         with pytest.raises(OverflowError):
-            _fit_logistic(np.zeros((2, 2)), np.array([0, 1]), "saga")
+            _fit_logistic(np.zeros((2, 2)), np.array([0, 1]), solver)
 
     def test_constructor_validates_solver(self):
         with pytest.raises(ValueError, match="solver must be"):
             HProbes(MODEL, TOK, solver="bogus")
+
+    def test_constructor_accepts_newton_cd(self):
+        p = HProbes(MODEL, TOK, solver="newton-cd")
+        assert p.solver == "newton-cd"
+        assert p.solver_ is None
 
     def test_default_fit_records_liblinear(self):
         # existing fixture probe was fit with default settings -> auto under ceiling
@@ -1323,6 +1329,12 @@ class TestSolverFallback:
         p.fit(SAMPLES, options_key="options", answer_key="answer")
         assert p.is_fitted_
         assert p.solver_ == "saga"
+
+    def test_fit_with_newton_cd_forced_works_tiny(self):
+        p = HProbes(MODEL, TOK, l1_C=10, solver="newton-cd")
+        p.fit(SAMPLES, options_key="options", answer_key="answer")
+        assert p.is_fitted_
+        assert p.solver_ == "newton-cd"
 
     def test_stability_uses_effective_saga_solver(self):
         from test_grid import _artifact
@@ -1342,6 +1354,25 @@ class TestSolverFallback:
         assert stab["solver"] == "saga"
         assert stab["solver_used"] == "saga"
         assert stab["solvers_used_per_run"] == ["saga"] * 5
+
+    def test_stability_uses_effective_newton_cd_solver(self):
+        from test_grid import _artifact
+
+        p = HProbes(
+            None,
+            None,
+            l1_C=1.0,
+            solver="newton-cd",
+            stability=True,
+            stability_n_jobs=1,
+        )
+        p.fit_on_features(_artifact("live"), options_key="options")
+        assert p.solver_ == "newton-cd"
+        assert p.n_neurons_ > 0
+        stab = p._stability_results_
+        assert stab["solver"] == "newton-cd"
+        assert stab["solver_used"] == "newton-cd"
+        assert stab["solvers_used_per_run"] == ["newton-cd"] * 5
 
     def test_stability_propagates_requested_solver(self, monkeypatch):
         import hprobes.probe as probe_mod
@@ -1409,6 +1440,23 @@ class TestSolverFallback:
         data = json.loads(Path(json_path).read_text())
         assert data["config"]["solver"] == "saga"
         assert data["config"]["solver_used"] == "saga"
+
+    def test_save_load_newton_cd_probe(self, tmp_path):
+        p = HProbes(MODEL, TOK, l1_C=10, solver="newton-cd")
+        p.fit(SAMPLES, options_key="options", answer_key="answer")
+        base = str(tmp_path / "probe")
+        json_path = p.save(base)
+        data = json.loads(Path(json_path).read_text())
+        assert data["config"]["solver"] == "newton-cd"
+        assert data["config"]["solver_used"] == "newton-cd"
+        loaded = HProbes.load(base, MODEL, TOK)
+        assert loaded.solver == "newton-cd"
+        assert loaded.solver_ == "newton-cd"
+        assert loaded.h_neurons_ == p.h_neurons_
+        np.testing.assert_allclose(loaded._clf.coef_, p._clf.coef_)
+        result = loaded.score_on(SAMPLES, options_key="options", answer_key="answer")
+        assert "auroc" in result
+        assert "balanced_accuracy" in result
 
 
 class TestMoeWriteNorms:
