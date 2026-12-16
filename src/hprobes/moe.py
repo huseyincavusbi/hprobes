@@ -836,7 +836,7 @@ def _probe_metrics(X: np.ndarray, y: np.ndarray, l1_C: float, seed: int) -> Dict
     if X.shape[1] == 0 or len(np.unique(y)) < 2:
         return {**out, "n_selected": 0, "selected": [], "llr": 0.0, "perm_p": 1.0}
     clf = LogisticRegression(
-        solver="liblinear", l1_ratio=1, C=l1_C, max_iter=1000, random_state=seed
+        solver="liblinear", l1_ratio=1, alpha=1.0 / l1_C, max_iter=1000, random_state=seed
     )
     clf.fit(X, y)
     coef = clf.coef_[0]
@@ -848,7 +848,7 @@ def _probe_metrics(X: np.ndarray, y: np.ndarray, l1_C: float, seed: int) -> Dict
     for _ in range(200):
         yp = rng.permutation(y)
         c = LogisticRegression(
-            solver="liblinear", l1_ratio=1, C=l1_C, max_iter=1000, random_state=seed
+            solver="liblinear", l1_ratio=1, alpha=1.0 / l1_C, max_iter=1000, random_state=seed
         )
         c.fit(X, yp)
         null.append(float(c.decision_function(X) @ (2 * yp - 1)))
@@ -928,7 +928,7 @@ def _fit_selected_moe_features(
     clf = LogisticRegression(
         solver="liblinear",
         l1_ratio=1,
-        C=l1_C,
+        alpha=1.0 / l1_C,
         max_iter=1000,
         random_state=seed,
     )
