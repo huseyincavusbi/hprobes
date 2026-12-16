@@ -109,6 +109,9 @@ def fingerprint_model(model: Any, layers: List[int]) -> str:
     for p in picks:
         total, total_abs = _chunked_sums(p)
         parts.append(f"{p.numel()}:{total:.6f}:{total_abs:.6f}")
+    quantization = getattr(model, "_hprobes_quantization", None)
+    if quantization is not None:
+        parts.append(json.dumps(quantization, sort_keys=True, default=str))
     try:
         import transformers  # noqa: PLC0415
 
