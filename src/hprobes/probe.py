@@ -892,6 +892,9 @@ class HProbes:
         self._answer_key: str = "answer"
         self._use_chat_template: bool = False
         self._causal_max_new_tokens: Optional[int] = None
+        self._quantization: Optional[Dict[str, Any]] = copy.deepcopy(
+            getattr(model, "_hprobes_quantization", None)
+        )
 
         # Validation split cache
         self._val_prompts: List[str] = []
@@ -1036,6 +1039,8 @@ class HProbes:
                 f"have {artifact.rows.shape[1]}"
             )
         self._ensure_layout_from_artifact(artifact)
+        if artifact.meta.get("quantization") is not None:
+            self._quantization = copy.deepcopy(artifact.meta["quantization"])
         self._clf = None
         self.is_fitted_ = False
         self.score_results_ = None
@@ -1372,6 +1377,8 @@ class HProbes:
                 },
             },
         )
+        if self._quantization is not None:
+            artifact.meta["quantization"] = copy.deepcopy(self._quantization)
         artifact.validate()
         return artifact
 
@@ -1437,6 +1444,8 @@ class HProbes:
             raise ValueError("fit_on_features requires live-path rows")
         validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
+        if artifact.meta.get("quantization") is not None:
+            self._quantization = copy.deepcopy(artifact.meta["quantization"])
         valid_prompts = artifact.prompts
         valid_gt = artifact.ground_truth
         per_sample = artifact.per_sample
@@ -1947,6 +1956,8 @@ class HProbes:
                 },
             },
         )
+        if self._quantization is not None:
+            artifact.meta["quantization"] = copy.deepcopy(self._quantization)
         artifact.validate()
         return artifact
 
@@ -1965,6 +1976,8 @@ class HProbes:
             raise ValueError("fit_on_response_features requires dual-span rows")
         validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
+        if artifact.meta.get("quantization") is not None:
+            self._quantization = copy.deepcopy(artifact.meta["quantization"])
         valid_prompts = artifact.prompts
         valid_gt = artifact.ground_truth
         per_sample = artifact.per_sample
@@ -3109,6 +3122,7 @@ class HProbes:
             "readout_max_new_tokens": self.readout_max_new_tokens,
             "causal_max_new_tokens": self._causal_max_new_tokens,
             "options_key": self._options_key,
+            "quantization": self._quantization,
         }
 
         if self.save_predictions and self._predictions_:
@@ -3265,6 +3279,8 @@ class HProbes:
         probe._val_prompts = list(metadata.get("val_prompts", []))
         probe._val_gt = list(metadata.get("val_gt", []))
         probe._val_response_samples = list(metadata.get("val_response_samples", []))
+        if "quantization" in config:
+            probe._quantization = copy.deepcopy(config["quantization"])
         probe.is_fitted_ = True
 
         return probe

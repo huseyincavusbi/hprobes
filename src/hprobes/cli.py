@@ -1428,13 +1428,17 @@ def cmd_fit(args: argparse.Namespace) -> None:
     print(sep + "\n")
 
 
-def _update_probe_causal(probe_path: str, causal_info: dict) -> Path:
+def _update_probe_causal(
+    probe_path: str, causal_info: dict, quantization: Optional[dict] = None
+) -> Path:
     """Write ``causal_validation`` into an existing probe JSON without rewriting tensors."""
     from hprobes.probe import _artifact_path
 
     json_path = _artifact_path(probe_path, ".json")
     data = json.loads(json_path.read_text())
     data["causal_validation"] = causal_info
+    if quantization is not None:
+        data["validation_quantization"] = quantization
     json_path.write_text(json.dumps(data, indent=2, default=_json_default))
     return json_path
 
@@ -1584,7 +1588,11 @@ def cmd_validate(args: argparse.Namespace) -> None:
         for alpha, acc in sorted(cv.items()):
             print(f"    α={alpha:.1f} → {acc:.3f}")
 
-    json_path = _update_probe_causal(args.probe, causal_info)
+    json_path = _update_probe_causal(
+        args.probe,
+        causal_info,
+        quantization=getattr(model, "_hprobes_quantization", None),
+    )
     print(f"\n  Updated {json_path} with causal_validation")
     print(sep + "\n")
 

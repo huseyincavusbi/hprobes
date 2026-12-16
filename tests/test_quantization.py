@@ -198,3 +198,80 @@ class TestQuantizedLoaderValidation:
         )
         with pytest.raises(ImportError, match=r"hprobes\[quant\]"):
             cli._load_model(args)
+
+
+class TestQuantizationMetadata:
+    META = {
+        "method": "nf4",
+        "quant_type": "nf4",
+        "backend": "bitsandbytes",
+        "compute_dtype": "bfloat16",
+        "double_quant": True,
+    }
+
+    def test_probe_init_reads_model_quantization(self):
+        import types
+
+        from hprobes import HProbes
+
+        model = types.SimpleNamespace(_hprobes_quantization=self.META)
+        probe = HProbes(model, None)
+        assert probe._quantization == self.META
+
+    def test_extraction_fit_save_load_persist_quantization(self, tmp_path, monkeypatch):
+        import json
+
+        from hprobes import HProbes
+        from test_probe import MODEL, SAMPLES, TOK
+
+        monkeypatch.setattr(MODEL, "_hprobes_quantization", self.META, raising=False)
+        probe = HProbes(MODEL, TOK)
+        art = probe.extract_features(SAMPLES, options_key="options", answer_key="answer")
+        assert art.meta["quantization"] == self.META
+
+        fit = HProbes(None, None).fit_on_features(art, options_key="options")
+        assert fit._quantization == self.META
+
+        base = str(tmp_path / "probe")
+        fit.save(base)
+        doc = json.loads((tmp_path / "probe.json").read_text())
+        assert doc["config"]["quantization"] == self.META
+        loaded = HProbes.load(base, MODEL, TOK)
+        assert loaded._quantization == self.META
+
+    def test_response_extraction_persists_quantization(self, monkeypatch):
+        from hprobes import HProbes
+        from test_probe import MODEL, TOK
+
+        samples = [
+            {
+                "question": f"Describe {i}.",
+                "response": f"The answer is X{i}.",
+                "answer_tokens": ["X"],
+                "judge": i % 2 == 0,
+            }
+            for i in range(4)
+        ]
+        monkeypatch.setattr(MODEL, "_hprobes_quantization", self.META, raising=False)
+        art = HProbes(MODEL, TOK).extract_features_from_responses(samples)
+        assert art.meta["quantization"] == self.META
+
+    def test_fingerprint_includes_quantization_metadata(self):
+        from hprobes.rows import fingerprint_model
+
+        model = torch.nn.Linear(4, 2)
+        base = fingerprint_model(model, [0])
+        model._hprobes_quantization = self.META
+        assert fingerprint_model(model, [0]) != base
+
+    def test_update_probe_causal_records_validation_quantization(self, tmp_path):
+        import json
+
+        from hprobes.cli import _update_probe_causal
+
+        base = tmp_path / "probe"
+        (tmp_path / "probe.json").write_text(json.dumps({"config": {}}))
+        path = _update_probe_causal(str(base), {"h_neurons": {}}, quantization=self.META)
+        doc = json.loads(path.read_text())
+        assert doc["causal_validation"] == {"h_neurons": {}}
+        assert doc["validation_quantization"] == self.META
