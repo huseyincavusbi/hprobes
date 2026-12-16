@@ -182,19 +182,46 @@ def _get_weight_name(model: torch.nn.Module, layer_idx: int) -> str:
     return f"model.layers.{layer_idx}.mlp.down_proj.weight"
 
 
+def _dequantize_4bit(weight_data: torch.Tensor, quant_state) -> torch.Tensor:
+    """Dequantize packed bitsandbytes 4-bit weights to their effective matrix."""
+    try:
+        from bitsandbytes.functional import dequantize_4bit  # noqa: PLC0415
+    except ImportError as exc:
+        raise ImportError(
+            "Quantized down_proj weights require bitsandbytes. "
+            "Install with `pip install 'hprobes[quant]'`."
+        ) from exc
+    return dequantize_4bit(weight_data, quant_state)
+
+
 def precompute_col_norms(
     model: torch.nn.Module,
     layers: List[int],
 ) -> Dict[int, torch.Tensor]:
     """Precompute ‖W_down[:, j]‖₂ for each layer.
 
+    For bitsandbytes 4-bit layers, column norms are computed from the
+    dequantized effective weight matrix (never from packed uint8 storage).
     Returns dict mapping layer_idx → (intermediate_dim,) tensor of column norms.
     Computed once and reused across all samples.
     """
     col_norms = {}
     for layer_idx in layers:
         down_proj = get_mlp_down_proj(model, layer_idx)
-        W = down_proj.weight.detach().float()
+        weight = down_proj.weight
+        quant_state = getattr(weight, "quant_state", None)
+        if quant_state is None:
+            quant_state = getattr(down_proj, "quant_state", None)
+        if quant_state is not None:
+            W = _dequantize_4bit(weight.data, quant_state).detach().float()
+        elif weight.is_floating_point():
+            W = weight.detach().float()
+        else:
+            raise ValueError(
+                f"down_proj weight at layer {layer_idx} has non-floating dtype "
+                f"{weight.dtype} without a bitsandbytes quant_state; "
+                "quantized down_proj weights must be dequantized before computing CETT norms."
+            )
         if W.device.type == "meta":
             W = _materialize_meta_weight(model, W, _get_weight_name(model, layer_idx))
 
