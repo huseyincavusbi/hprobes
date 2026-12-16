@@ -3279,7 +3279,7 @@ class HProbes:
         probe._val_prompts = list(metadata.get("val_prompts", []))
         probe._val_gt = list(metadata.get("val_gt", []))
         probe._val_response_samples = list(metadata.get("val_response_samples", []))
-        if "quantization" in config:
+        if config.get("quantization") is not None:
             probe._quantization = copy.deepcopy(config["quantization"])
         probe.is_fitted_ = True
 

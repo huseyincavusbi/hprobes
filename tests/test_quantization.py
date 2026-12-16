@@ -275,3 +275,102 @@ class TestQuantizationMetadata:
         doc = json.loads(path.read_text())
         assert doc["causal_validation"] == {"h_neurons": {}}
         assert doc["validation_quantization"] == self.META
+
+
+class TestQuantizedLoaderSuccessPath:
+    def test_build_4bit_config_metadata(self, monkeypatch):
+        import types
+
+        from hprobes import cli
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+        monkeypatch.setattr(cli, "_require_bitsandbytes", lambda: object())
+        args = types.SimpleNamespace(
+            device="cuda", dtype="auto", load_in_4bit=True, bnb_compute_dtype="auto"
+        )
+        device, config, meta = cli._build_4bit_config(args)
+        assert device == "cuda"
+        assert meta == {
+            "method": "nf4",
+            "quant_type": "nf4",
+            "backend": "bitsandbytes",
+            "compute_dtype": "bfloat16",
+            "double_quant": True,
+        }
+        assert getattr(config, "load_in_4bit", False) is True
+
+    def test_load_model_4bit_passes_quantization_config(self, monkeypatch):
+        import types
+
+        import transformers
+
+        from hprobes import cli
+
+        captured = {}
+
+        class FakeTok:
+            @staticmethod
+            def from_pretrained(name, **kwargs):
+                return "tok"
+
+        class FakeModel:
+            def eval(self):
+                return self
+
+        class FakeAutoModel:
+            @staticmethod
+            def from_pretrained(name, **kwargs):
+                captured["kwargs"] = kwargs
+                return FakeModel()
+
+        class FakeConfig:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        monkeypatch.setattr(transformers, "AutoTokenizer", FakeTok)
+        monkeypatch.setattr(transformers, "AutoModelForCausalLM", FakeAutoModel)
+        monkeypatch.setattr(transformers, "BitsAndBytesConfig", FakeConfig)
+        monkeypatch.setattr(cli, "_require_bitsandbytes", lambda: object())
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+        args = types.SimpleNamespace(
+            model="fake/model",
+            device="auto",
+            dtype="auto",
+            trust_remote_code=False,
+            load_in_4bit=True,
+            bnb_compute_dtype="auto",
+        )
+        tokenizer, model = cli._load_model(args)
+        assert tokenizer == "tok"
+        assert captured["kwargs"]["device_map"] == "cuda"
+        assert captured["kwargs"]["quantization_config"].kwargs == {
+            "load_in_4bit": True,
+            "bnb_4bit_quant_type": "nf4",
+            "bnb_4bit_compute_dtype": torch.float16,
+            "bnb_4bit_use_double_quant": True,
+        }
+        assert "dtype" not in captured["kwargs"]
+        assert model._hprobes_quantization["compute_dtype"] == "float16"
+
+    def test_load_keeps_target_quantization_when_saved_probe_is_unquantized(
+        self, tmp_path, monkeypatch
+    ):
+        import json
+
+        from hprobes import HProbes
+        from test_probe import MODEL, SAMPLES, TOK
+
+        base = str(tmp_path / "probe")
+        fitted = HProbes(MODEL, TOK, l1_C=10).fit(
+            SAMPLES, options_key="options", answer_key="answer"
+        )
+        fitted.save(base)
+        doc = json.loads((tmp_path / "probe.json").read_text())
+        assert doc["config"]["quantization"] is None
+
+        meta = TestQuantizationMetadata.META
+        monkeypatch.setattr(MODEL, "_hprobes_quantization", meta, raising=False)
+        loaded = HProbes.load(base, MODEL, TOK)
+        assert loaded._quantization == meta
