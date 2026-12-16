@@ -37,7 +37,7 @@ hprobes run \
 | `--output` | auto-named | Base path for output files (`.json` + `.pkl`) |
 | `--device` | `auto` | Device: `auto`, `cpu`, `mps`, `cuda` |
 | `--dtype` | `auto` | Precision: `auto`, `float16`, `bfloat16`, `float32` |
-| `--load-in-4bit` | off | Load weights in bitsandbytes NF4 4-bit (CUDA only; experimental) |
+| `--load-in-4bit` | off | Load weights in bitsandbytes NF4 4-bit (CPU/MPS/CUDA/ROCm; experimental) |
 | `--bnb-compute-dtype` | `auto` | Compute dtype for `--load-in-4bit`: `auto`, `float16`, `bfloat16` |
 | `--attn-implementation` | `auto` | Attention implementation: `auto`, `eager`, `sdpa`, `flash_attention_2` |
 | `--l1-c` | `0.5` | Inverse L1 regularisation strength (Python API default is `0.01`) |
@@ -100,7 +100,7 @@ Causal validation follows the same readout: with `generate`/`both`, each alpha's
 measured on generated answers, and unparseable generations count as **incorrect** so the
 denominator stays fixed across alphas.
 
-### Optional 4-bit NF4 loading (CUDA only, experimental)
+### Optional 4-bit NF4 loading (experimental)
 
 `run`, `extract`, `validate`, `responses`, and `transfer` accept:
 
@@ -109,10 +109,10 @@ denominator stays fixed across alphas.
 --bnb-compute-dtype {auto,float16,bfloat16}
 ```
 
-Install the optional dependency with `pip install 'hprobes[quant]'` (bitsandbytes). The flag:
-- requires a CUDA device (CPU/MPS are rejected with a clear error);
+Install the optional dependency with `pip install 'hprobes[quant]'` (requires `bitsandbytes>=0.50`). The flag:
+- works on CUDA (NVIDIA/ROCm), MPS, and CPU; explicit unavailable devices are rejected with a clear error;
 - loads NF4 weights with double quantization (`bnb_4bit_quant_type="nf4"`, `bnb_4bit_use_double_quant=True`);
-- uses `--bnb-compute-dtype` for compute (`auto` picks `bfloat16` when supported by the GPU, else `float16`);
+- uses `--bnb-compute-dtype` for compute (`auto` picks `bfloat16` on CUDA when supported, `float16` on MPS, `bfloat16` on CPU);
 - cannot be combined with an explicit `--dtype` (use `--bnb-compute-dtype` instead);
 - is not available on `moe`, `steer`, or `edit` in this initial scope.
 
@@ -177,7 +177,7 @@ hprobes validate \
   --causal-samples 100
 ```
 
-Uses the validation samples and generation budget saved in the probe metadata. Supports `--alphas`, `--causal-samples`, `--causal-seeds`, `--random-baseline`, `--max-new-tokens`, and optional `--load-in-4bit` / `--bnb-compute-dtype` on CUDA. Updates `<probe>.json` with the `causal_validation` results (plus `validation_quantization` when validated on a quantized model).
+Uses the validation samples and generation budget saved in the probe metadata. Supports `--alphas`, `--causal-samples`, `--causal-seeds`, `--random-baseline`, `--max-new-tokens`, and optional `--load-in-4bit` / `--bnb-compute-dtype` (CPU/MPS/CUDA/ROCm). Updates `<probe>.json` with the `causal_validation` results (plus `validation_quantization` when validated on a quantized model).
 
 ## `hprobes moe`
 

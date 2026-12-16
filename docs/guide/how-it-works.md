@@ -61,12 +61,12 @@ The `l1_C` parameter controls sparsity — lower values yield fewer, more confid
 
 #### Optional 4-bit (NF4) models
 
-On CUDA, `run`, `extract`, `validate`, `responses`, and `transfer` can load bitsandbytes NF4
-4-bit weights with `--load-in-4bit` (optional extra: `pip install 'hprobes[quant]'`). CETT
-column norms are computed from the **dequantized effective `down_proj` weight** layer by layer
-— never from packed uint8 storage — and quantization metadata is persisted in row and probe
-JSON (`config.quantization`). Quantized runs are an experimental low-VRAM option and are not
-bit-identical to bf16/fp16.
+On CPU/MPS/CUDA/ROCm, `run`, `extract`, `validate`, `responses`, and `transfer` can load
+bitsandbytes NF4 4-bit weights with `--load-in-4bit` (optional extra:
+`pip install 'hprobes[quant]'`, bitsandbytes>=0.50). CETT column norms are computed from the
+**dequantized effective `down_proj` weight** layer by layer — never from packed uint8 storage —
+and quantization metadata is persisted in row and probe JSON (`config.quantization`).
+Quantized runs are an experimental low-VRAM option and are not bit-identical to bf16/fp16.
 
 #### Large-matrix solver fallback (#47)
 

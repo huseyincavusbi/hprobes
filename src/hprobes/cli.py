@@ -2253,7 +2253,7 @@ def _add_quantization_args(p):
         "--load-in-4bit",
         action="store_true",
         dest="load_in_4bit",
-        help="Load model weights in bitsandbytes NF4 4-bit (CUDA only; experimental).",
+        help="Load model weights in bitsandbytes NF4 4-bit (CPU/MPS/CUDA/ROCm; experimental).",
     )
     p.add_argument(
         "--bnb-compute-dtype",
