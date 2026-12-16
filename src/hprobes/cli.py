@@ -191,6 +191,73 @@ def _uses_mps(device: str) -> bool:
     return bool(torch.backends.mps.is_available())
 
 
+def _resolve_4bit_device(device: str) -> str:
+    """Resolve/validate a CUDA device for bitsandbytes 4-bit loading."""
+    import torch
+
+    device_str = str(device or "auto")
+    if device_str in ("cpu", "mps") or device_str.startswith("mps"):
+        raise ValueError(
+            f"--load-in-4bit requires a CUDA device, got {device_str!r}; CPU/MPS are not supported."
+        )
+    if not torch.cuda.is_available():
+        raise ValueError(
+            "--load-in-4bit requires a CUDA GPU, but torch.cuda.is_available() is False."
+        )
+    if device_str in ("auto", "cuda"):
+        return "cuda"
+    if not device_str.startswith("cuda"):
+        raise ValueError(f"--load-in-4bit supports only CUDA devices, got {device_str!r}.")
+    return device_str
+
+
+def _require_bitsandbytes():
+    try:
+        import bitsandbytes as bnb
+    except ImportError as exc:
+        raise ImportError(
+            "--load-in-4bit requires bitsandbytes. Install with `pip install 'hprobes[quant]'`."
+        ) from exc
+    return bnb
+
+
+def _resolve_4bit_compute_dtype(requested: str) -> str:
+    import torch
+
+    if requested == "auto":
+        return "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+    return requested
+
+
+def _build_4bit_config(args):
+    """Validate 4-bit args and return (device, BitsAndBytesConfig, metadata)."""
+    import torch
+    from transformers import BitsAndBytesConfig
+
+    device = _resolve_4bit_device(args.device)
+    if getattr(args, "dtype", "auto") != "auto":
+        raise ValueError(
+            "--dtype cannot be combined with --load-in-4bit; use --bnb-compute-dtype instead."
+        )
+    _require_bitsandbytes()
+    compute_name = _resolve_4bit_compute_dtype(getattr(args, "bnb_compute_dtype", "auto"))
+    compute_dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[compute_name]
+    config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=compute_dtype,
+        bnb_4bit_use_double_quant=True,
+    )
+    meta = {
+        "method": "nf4",
+        "quant_type": "nf4",
+        "backend": "bitsandbytes",
+        "compute_dtype": compute_name,
+        "double_quant": True,
+    }
+    return device, config, meta
+
+
 def _load_model(args):
     """Load tokenizer and model from args. Returns (tokenizer, model)."""
     import torch
@@ -212,15 +279,41 @@ def _load_model(args):
             UserWarning,
         )
 
+    use_4bit = bool(getattr(args, "load_in_4bit", False))
+    quant_device = None
+    quant_config = None
+    quant_meta = None
+    if use_4bit:
+        quant_device, quant_config, quant_meta = _build_4bit_config(args)
+
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=args.trust_remote_code)
+    attn = getattr(args, "attn_implementation", "auto")
+    experts = getattr(args, "experts_implementation", "auto")
+    if use_4bit:
+        load_kwargs = {
+            "quantization_config": quant_config,
+            "device_map": quant_device,
+            "trust_remote_code": args.trust_remote_code,
+        }
+        if attn not in ("auto", None):
+            load_kwargs["attn_implementation"] = attn
+        if experts not in ("auto", None):
+            load_kwargs["experts_implementation"] = experts
+        model = AutoModelForCausalLM.from_pretrained(args.model, **load_kwargs)
+        model.eval()
+        model._hprobes_quantization = quant_meta
+        print(
+            f"\n  [hprobes] 4-bit NF4 enabled "
+            f"(compute_dtype={quant_meta['compute_dtype']}, double_quant=True)"
+        )
+        return tokenizer, model
+
     load_kwargs = {
         "dtype": dtype_map[args.dtype],
         "trust_remote_code": args.trust_remote_code,
     }
-    attn = getattr(args, "attn_implementation", "auto")
     if attn not in ("auto", None):
         load_kwargs["attn_implementation"] = attn
-    experts = getattr(args, "experts_implementation", "auto")
     if experts not in ("auto", None):
         load_kwargs["experts_implementation"] = experts
     if _uses_mps(args.device):
@@ -2136,6 +2229,24 @@ def cmd_edit(args: argparse.Namespace) -> None:
     print(sep + "\n")
 
 
+def _add_quantization_args(p):
+    """Add optional bitsandbytes 4-bit model-loading flags."""
+    p.add_argument(
+        "--load-in-4bit",
+        action="store_true",
+        dest="load_in_4bit",
+        help="Load model weights in bitsandbytes NF4 4-bit (CUDA only; experimental).",
+    )
+    p.add_argument(
+        "--bnb-compute-dtype",
+        choices=["auto", "float16", "bfloat16"],
+        default="auto",
+        dest="bnb_compute_dtype",
+        help="Compute dtype for --load-in-4bit: auto selects bfloat16 when supported, "
+        "else float16 (default: auto).",
+    )
+
+
 def _add_common_model_args(p):
     """Add --device, --dtype, --attn-implementation, and --trust-remote-code."""
     p.add_argument("--device", default="auto", help="Device: auto, cpu, mps, cuda (default: auto)")
@@ -2480,6 +2591,7 @@ def main() -> None:
         help="Base path to save results (default: auto-named in cwd)",
     )
     _add_common_model_args(run_p)
+    _add_quantization_args(run_p)
     _add_common_probe_args(run_p)
     _add_grid_args(run_p)
     run_p.add_argument(
@@ -2546,6 +2658,7 @@ def main() -> None:
         help="Base path for cached rows (.npz + .json)",
     )
     _add_common_model_args(extract_p)
+    _add_quantization_args(extract_p)
     extract_p.add_argument(
         "--batch-size",
         type=int,
@@ -2709,6 +2822,7 @@ def main() -> None:
     )
     validate_p.add_argument("--model", required=True, help="HuggingFace model ID")
     _add_common_model_args(validate_p)
+    _add_quantization_args(validate_p)
     validate_p.add_argument(
         "--alphas",
         default=None,
@@ -3012,6 +3126,7 @@ def main() -> None:
         help="Base path to save results (default: auto-named in cwd)",
     )
     _add_common_model_args(resp_p)
+    _add_quantization_args(resp_p)
     _add_common_probe_args(resp_p)
 
     # ── hprobes transfer ───────────────────────────────────────────────────────
@@ -3105,6 +3220,7 @@ def main() -> None:
         help="Judge method: rule (normalized substring match) or refusal (uncertainty detection for NonExist). Default: rule.",
     )
     _add_common_model_args(transfer_p)
+    _add_quantization_args(transfer_p)
 
     # ── hprobes compare ────────────────────────────────────────────────────────
     compare_p = subparsers.add_parser(
