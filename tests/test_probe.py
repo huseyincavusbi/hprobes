@@ -1270,7 +1270,7 @@ class TestFitMoERecordIsolation:
 
 
 # ---------------------------------------------------------------------------
-# solver fallback (#47): int32 pre-check + saga fallback
+# solver defaults/fallback (#47/#96): auto->newton-cd, liblinear->newton-cd fallback
 # ---------------------------------------------------------------------------
 
 
@@ -1289,14 +1289,16 @@ class TestSolverFallback:
         X = sparse.csr_matrix(np.eye(4, dtype=np.float32))
         assert _liblinear_units(X) == 4
 
-    def test_resolve_solver_arithmetic(self):
+    def test_resolve_solver_defaults(self):
         from hprobes.probe import _LIBLINEAR_INT32_CEILING, _resolve_solver
 
         ceil = _LIBLINEAR_INT32_CEILING
-        assert _resolve_solver("auto", ceil) == "liblinear"  # at ceiling = still safe
-        assert _resolve_solver("auto", ceil + 1) == "saga"
+        assert _resolve_solver("auto") == "newton-cd"
+        assert _resolve_solver("auto", ceil) == "newton-cd"
+        assert _resolve_solver("auto", ceil + 1) == "newton-cd"
         assert _resolve_solver("liblinear", ceil + 1) == "liblinear"  # explicit wins
         assert _resolve_solver("saga", 1) == "saga"
+        assert _resolve_solver("newton-cd", 1) == "newton-cd"
 
     def test_fit_logistic_falls_back_on_overflow(self, monkeypatch):
         import hprobes.probe as probe_mod
@@ -1315,8 +1317,8 @@ class TestSolverFallback:
 
         monkeypatch.setattr(probe_mod, "LogisticRegression", FlakyLR)
         clf, used = _fit_logistic(np.zeros((2, 2)), np.array([0, 1]), "liblinear")
-        assert calls == ["liblinear", "saga"]
-        assert used == "saga"
+        assert calls == ["liblinear", "newton-cd"]
+        assert used == "newton-cd"
 
     @pytest.mark.parametrize("solver", ["saga", "newton-cd"])
     def test_fit_logistic_propagates_explicit_solver_overflow(self, monkeypatch, solver):
@@ -1343,9 +1345,9 @@ class TestSolverFallback:
         assert p.solver == "newton-cd"
         assert p.solver_ is None
 
-    def test_default_fit_records_liblinear(self):
-        # existing fixture probe was fit with default settings -> auto under ceiling
-        assert _PROBE.solver_ == "liblinear"
+    def test_default_fit_records_newton_cd(self):
+        # existing fixture probe was fit with default settings -> auto uses newton-cd
+        assert _PROBE.solver_ == "newton-cd"
 
     def test_fit_with_saga_forced_works_tiny(self):
         p = HProbes(MODEL, TOK, l1_C=10, solver="saga")
@@ -1442,19 +1444,16 @@ class TestSolverFallback:
         X = rng.normal(size=(20, 4)).astype(np.float32)
         y = (np.arange(20) % 2).astype(int)
         out = _run_stability_check(X, y, 1.0, n_runs=2, base_seed=0, solver="liblinear", n_jobs=1)
-        assert calls == ["liblinear", "saga", "liblinear", "saga"]
+        assert calls == ["liblinear", "newton-cd", "liblinear", "newton-cd"]
         assert out["solver"] == "liblinear"
-        assert out["solver_used"] == "saga"
-        assert out["solvers_used_per_run"] == ["saga", "saga"]
+        assert out["solver_used"] == "newton-cd"
+        assert out["solvers_used_per_run"] == ["newton-cd", "newton-cd"]
 
-    def test_auto_resolves_over_ceiling_with_monkeypatched_units(self, monkeypatch):
-        import hprobes.probe as probe_mod
-        from hprobes.probe import _LIBLINEAR_INT32_CEILING
-
-        monkeypatch.setattr(probe_mod, "_liblinear_units", lambda X: _LIBLINEAR_INT32_CEILING + 1)
+    def test_auto_resolves_to_newton_cd(self):
         p = HProbes(MODEL, TOK, l1_C=10)  # solver auto
         p.fit(SAMPLES, options_key="options", answer_key="answer")
-        assert p.solver_ == "saga"
+        assert p.solver == "auto"
+        assert p.solver_ == "newton-cd"
 
     def test_save_records_solver(self, tmp_path):
         p = HProbes(MODEL, TOK, l1_C=10, solver="saga")

@@ -1129,7 +1129,7 @@ class TestStageCommands:
         assert prov["role"] == "fit"
         assert prov["parent"]["path"] == features
         assert prov["parent"]["mode"] == "dual-span"
-        assert prov["config"]["solver_used"] == "liblinear"
+        assert prov["config"]["solver_used"] == "newton-cd"
         assert prov["config"]["n_iter"]
 
     def test_cmd_fit_rejects_incompatible_metadata(self, tmp_path, monkeypatch):
