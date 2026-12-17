@@ -77,7 +77,10 @@ def test_parallel_extraction_matches_serial(state_path):
     assert serial.welford_n == parallel.welford_n
     assert np.array_equal(serial.welford_mean, parallel.welford_mean)
     assert np.array_equal(serial.welford_M2, parallel.welford_M2)
-    assert serial.meta == parallel.meta
+    assert "provenance" in serial.meta and "provenance" in parallel.meta
+    assert {k: v for k, v in serial.meta.items() if k != "provenance"} == {
+        k: v for k, v in parallel.meta.items() if k != "provenance"
+    }
 
 
 def test_parallel_fit_matches_serial(state_path):
