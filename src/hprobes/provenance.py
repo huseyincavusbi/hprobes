@@ -30,7 +30,7 @@ _CORE_PACKAGES = (
     "huggingface-hub",
 )
 
-_SECRET_FLAG_PARTS = ("token", "secret", "password", "api_key", "apikey")
+_SECRET_FLAG_PARTS = ("token", "secret", "password", "api_key", "api-key", "apikey")
 
 
 def _jsonable(value: Any) -> Any:
