@@ -1324,6 +1324,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
         )
     artifact.meta["provenance"] = merge_provenance(
         base_provenance,
+        model={"id": args.model},
         data={
             "dataset": str(args.data),
             "dataset_name": Path(args.data).name,

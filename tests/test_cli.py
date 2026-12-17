@@ -1272,6 +1272,7 @@ class TestStageCommands:
         assert doc["meta"]["config"]["seed"] == 42
         prov = doc["meta"]["provenance"]
         assert prov["role"] == "extract"
+        assert prov["model"]["id"] == "toy"
         assert prov["data"]["dataset_name"] == "data.jsonl"
         assert len(prov["data"]["dataset_sha256"]) == 64
         assert prov["data"]["samples_requested"] == 4
