@@ -125,6 +125,29 @@ If H-Neurons are truly causal, suppressing them should change accuracy on the va
 
 Contrastive mode is recommended for most use cases. It produces more discriminative features because it captures the model's representation specifically at the point of answer generation.
 
+## Experiment Provenance
+
+Cached rows and saved probes embed a machine-readable provenance record so a
+result can be reproduced from its exact code, environment, model, and settings.
+
+- Rows JSON: `meta.provenance` (role `extract`) records the hprobes version, git
+  commit/branch/dirty state, Python/platform, installed package versions, model
+  name/revision/fingerprint, dtype/quantization/device, and extraction settings
+  (layer stride, batch/max-token limits, aggregation, key mappings, seed).
+- Probe JSON: top-level `provenance` (role `fit`) records solver requested and
+  effective (`solver_used`), `l1_C`/derived `alpha`, `l1_ratio`, `max_iter`,
+  `tol`, seed, validation split, top-k resolution, diagnostics flags, neuron
+  count, iteration counts, and a parent rows summary (including the extraction
+  provenance digest and, for `hprobes fit`, the rows path).
+- Causal validation: `validation_provenance` (role `validate`) records the
+  validation model/tokenizer and settings (alphas, samples, seeds, random
+  baseline, readout).
+
+Provenance dictionaries contain core and optional ML dependency versions plus
+the full installed-package snapshot; command-line values that look like tokens,
+secrets, passwords, or API keys are redacted. Old artifacts without provenance
+remain loadable and scoreable.
+
 ## Extract Once, Refit Many
 
 `fit()` couples the expensive forward phase (CETT extraction) with the cheap

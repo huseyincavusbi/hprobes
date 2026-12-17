@@ -1206,6 +1206,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
     import torch as _torch
 
     from hprobes import HProbes, __version__
+    from hprobes.provenance import collect_provenance, file_sha256, merge_provenance
     from hprobes.rows import save_rows
 
     sep = "─" * 68
@@ -1215,6 +1216,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
     print(sep)
 
     samples = load_samples(args.data, args.samples)
+    samples_loaded = len(samples)
     out_path = args.output
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -1310,6 +1312,44 @@ def cmd_extract(args: argparse.Namespace) -> None:
     artifact.meta.setdefault("config", {})
     artifact.meta["config"]["layer_stride"] = args.layer_stride
     artifact.meta["config"]["seed"] = args.seed
+    base_provenance = artifact.meta.get("provenance")
+    if base_provenance is None:
+        base_provenance = collect_provenance(
+            "extract",
+            model=model,
+            tokenizer=tokenizer,
+            model_id=args.model,
+            device=str(getattr(args, "device", None) or "auto"),
+            quantization=getattr(model, "_hprobes_quantization", None),
+        )
+    artifact.meta["provenance"] = merge_provenance(
+        base_provenance,
+        model={"id": args.model},
+        data={
+            "dataset": str(args.data),
+            "dataset_name": Path(args.data).name,
+            "dataset_sha256": file_sha256(args.data),
+            "samples_requested": args.samples,
+            "samples_loaded": samples_loaded,
+            "samples_used": len(samples),
+            "n_features": int(artifact.meta.get("n_features") or artifact.rows.shape[1]),
+            "n_rows": int(artifact.rows.shape[0]),
+            "seed": args.seed,
+        },
+        config={
+            "mode": "mcq" if args.mcq else "open-ended",
+            "format": fmt,
+            "nudge": args.nudge,
+            "judge": args.judge,
+            "consistency_samples": args.consistency_samples,
+            "max_new_tokens": max_new_tokens,
+            "chat_template": bool(getattr(args, "chat_template", False)),
+            "readout": args.readout,
+            "layer_stride": args.layer_stride,
+            "max_tokens": args.max_tokens,
+            "seed": args.seed,
+        },
+    )
 
     paths = save_rows(artifact, out_path)
     print(
@@ -1407,6 +1447,8 @@ def cmd_fit(args: argparse.Namespace) -> None:
             fitted_probe.model_id = meta.get("model_name")
             fitted_probe.dataset_name = meta.get("dataset")
             fitted_probe.n_samples_used = int(meta.get("n_samples") or len(artifact.samples))
+            if getattr(fitted_probe, "_rows_source", None) is not None:
+                fitted_probe._rows_source["path"] = str(args.features)
         _print_grid_summary(result.summary)
         for fitted_probe, record in zip(result, result.summary["results"]):
             saved = fitted_probe.save(f"{args.output}.{record['label']}")
@@ -1427,6 +1469,8 @@ def cmd_fit(args: argparse.Namespace) -> None:
     probe.model_id = meta.get("model_name")
     probe.dataset_name = meta.get("dataset")
     probe.n_samples_used = int(meta.get("n_samples") or len(artifact.samples))
+    if getattr(probe, "_rows_source", None) is not None:
+        probe._rows_source["path"] = str(args.features)
     print(f"  H-Neurons:   {probe.n_neurons_}  ({probe.neuron_ratio_:.3f}‰ of all features)")
     print(f"  Accuracy:    {probe.accuracy_:.3f}")
     print(f"  Layers:      {dict(sorted(probe.layer_distribution_.items()))}")
@@ -1439,7 +1483,10 @@ def cmd_fit(args: argparse.Namespace) -> None:
 
 
 def _update_probe_causal(
-    probe_path: str, causal_info: dict, quantization: Optional[dict] = None
+    probe_path: str,
+    causal_info: dict,
+    quantization: Optional[dict] = None,
+    provenance: Optional[dict] = None,
 ) -> Path:
     """Write ``causal_validation`` into an existing probe JSON without rewriting tensors."""
     from hprobes.probe import _artifact_path
@@ -1449,6 +1496,8 @@ def _update_probe_causal(
     data["causal_validation"] = causal_info
     if quantization is not None:
         data["validation_quantization"] = quantization
+    if provenance is not None:
+        data["validation_provenance"] = provenance
     json_path.write_text(json.dumps(data, indent=2, default=_json_default))
     return json_path
 
@@ -1598,10 +1647,41 @@ def cmd_validate(args: argparse.Namespace) -> None:
         for alpha, acc in sorted(cv.items()):
             print(f"    α={alpha:.1f} → {acc:.3f}")
 
+    from hprobes.provenance import collect_provenance
+
+    validation_provenance = collect_provenance(
+        "validate",
+        config={
+            "alphas": alphas,
+            "causal_samples": args.causal_samples,
+            "causal_seeds": n_seeds,
+            "random_baseline": bool(getattr(args, "random_baseline", False)),
+            "max_new_tokens": getattr(args, "max_new_tokens", None),
+            "readout": probe.readout,
+            "solver_used": getattr(probe, "solver_", None),
+        },
+        data={
+            "probe": str(args.probe),
+            "n_h_neurons": probe.n_neurons_,
+            "n_samples": causal_info.get("n_samples") if isinstance(causal_info, dict) else None,
+        },
+        parent={
+            "probe": str(args.probe),
+            "model_fp": getattr(probe, "_rows_source", {}).get("model_fp")
+            if getattr(probe, "_rows_source", None)
+            else None,
+        },
+        model=model,
+        tokenizer=tokenizer,
+        model_id=args.model,
+        device=str(getattr(args, "device", None) or "auto"),
+        quantization=getattr(model, "_hprobes_quantization", None),
+    )
     json_path = _update_probe_causal(
         args.probe,
         causal_info,
         quantization=getattr(model, "_hprobes_quantization", None),
+        provenance=validation_provenance,
     )
     print(f"\n  Updated {json_path} with causal_validation")
     print(sep + "\n")

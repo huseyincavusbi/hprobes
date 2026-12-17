@@ -161,8 +161,10 @@ def merge_shards(results: Sequence[_ShardResult], n_features: Optional[int] = No
         raise ValueError("no valid samples — every shard produced zero rows")
 
     baseline_meta = ordered[0].artifact.meta
+    baseline_compare = {k: v for k, v in baseline_meta.items() if k != "provenance"}
     for result in ordered[1:]:
-        if result.artifact.meta != baseline_meta:
+        compare = {k: v for k, v in result.artifact.meta.items() if k != "provenance"}
+        if compare != baseline_compare:
             raise ValueError(
                 "shard metadata differ; workers must load identical models and extraction config"
             )

@@ -1125,6 +1125,12 @@ class TestStageCommands:
         assert "l2_check" in doc
         assert "stability" in doc
         assert "correlation" in doc
+        prov = doc["provenance"]
+        assert prov["role"] == "fit"
+        assert prov["parent"]["path"] == features
+        assert prov["parent"]["mode"] == "dual-span"
+        assert prov["config"]["solver_used"] == "liblinear"
+        assert prov["config"]["n_iter"]
 
     def test_cmd_fit_rejects_incompatible_metadata(self, tmp_path, monkeypatch):
         import argparse
@@ -1264,6 +1270,17 @@ class TestStageCommands:
         assert doc["meta"]["max_new_tokens"] == 32
         assert doc["meta"]["causal_max_new_tokens"] == 32
         assert doc["meta"]["config"]["seed"] == 42
+        prov = doc["meta"]["provenance"]
+        assert prov["role"] == "extract"
+        assert prov["model"]["id"] == "toy"
+        assert prov["data"]["dataset_name"] == "data.jsonl"
+        assert len(prov["data"]["dataset_sha256"]) == 64
+        assert prov["data"]["samples_requested"] == 4
+        assert prov["data"]["samples_used"] == 4
+        assert prov["config"]["mode"] == "open-ended"
+        assert prov["config"]["consistency_samples"] == 1
+        assert prov["config"]["chat_template"] is True
+        assert "scikit-learn" in prov["environment"]["packages"]
 
     def test_cmd_validate_updates_probe_json(self, tmp_path, monkeypatch):
         import argparse
@@ -1337,6 +1354,14 @@ class TestStageCommands:
         assert cv["h_neurons"]["0.0"]["mean"] == 0.5
         assert seen["neurons"] == [(0, 0)]
         assert seen["subset_n"] == 4
+        vp = doc["validation_provenance"]
+        assert vp["role"] == "validate"
+        assert vp["config"]["alphas"] == [0.0, 1.0, 2.0]
+        assert vp["config"]["causal_samples"] == 4
+        assert vp["config"]["causal_seeds"] == 1
+        assert vp["data"]["probe"] == str(probe_base)
+        assert vp["data"]["n_samples"] == 4
+        assert "scikit-learn" in vp["environment"]["packages"]
 
 
 class TestGridCLI:

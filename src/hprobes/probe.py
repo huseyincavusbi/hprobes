@@ -1,6 +1,7 @@
 """HProbes — toolkit for H-Neuron discovery and causal validation."""
 
 import copy
+import hashlib
 import logging
 import json
 import os
@@ -32,6 +33,7 @@ from .cett import (
     scale_h_neurons,
     scale_h_neurons_batch,
 )
+from .provenance import collect_provenance
 from .rows import CETTRows, fingerprint_model, validate_fit_metadata
 
 _NOT_FITTED_MSG = "Call fit() before using this method."
@@ -55,6 +57,43 @@ def _artifact_base(path) -> Path:
 def _artifact_path(path, suffix: str) -> Path:
     base = _artifact_base(path)
     return base.with_name(base.name + suffix)
+
+
+def _model_device_str(model) -> Optional[str]:
+    try:
+        return str(next(model.parameters()).device)
+    except Exception:
+        return None
+
+
+def _rows_source_info(artifact: CETTRows) -> Dict[str, Any]:
+    provenance = artifact.meta.get("provenance")
+    digest = None
+    if provenance is not None:
+        digest = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, default=str).encode()
+        ).hexdigest()
+    return {
+        "mode": artifact.meta.get("mode"),
+        "n_samples": len(artifact.prompts),
+        "n_rows": int(artifact.rows.shape[0]),
+        "n_features": int(artifact.rows.shape[1]),
+        "model_name": artifact.meta.get("model_name"),
+        "model_fp": artifact.meta.get("model_fp"),
+        "extract_provenance_sha256": digest,
+    }
+
+
+def _clf_n_iter(clf) -> List[int]:
+    if clf is None:
+        return []
+    raw = getattr(clf, "n_iter_", None)
+    if raw is None:
+        return []
+    try:
+        return [int(x) for x in np.asarray(raw).ravel()]
+    except Exception:
+        return []
 
 
 def _welford_update_state(
@@ -897,6 +936,7 @@ class HProbes:
         self._quantization: Optional[Dict[str, Any]] = copy.deepcopy(
             getattr(model, "_hprobes_quantization", None)
         )
+        self._rows_source: Optional[Dict[str, Any]] = None
 
         # Validation split cache
         self._val_prompts: List[str] = []
@@ -1041,6 +1081,7 @@ class HProbes:
                 f"have {artifact.rows.shape[1]}"
             )
         self._ensure_layout_from_artifact(artifact)
+        self._rows_source = _rows_source_info(artifact)
         if artifact.meta.get("quantization") is not None:
             self._quantization = copy.deepcopy(artifact.meta["quantization"])
         self._clf = None
@@ -1348,6 +1389,23 @@ class HProbes:
         )
         if not cett_raw:
             raise ValueError("no valid samples — extraction produced zero rows")
+        model_fp = fingerprint_model(self.model, self._layers)
+        config = {
+            "mode": "live",
+            "question_key": question_key,
+            "options_key": options_key,
+            "answer_key": answer_key,
+            "answer_cue": answer_cue,
+            "batch_size": self.batch_size,
+            "max_tokens": self.max_tokens,
+            "readout": self.readout,
+            "label_fn": getattr(label_fn, "__name__", None) if label_fn is not None else "default",
+            "layer_stride": self.layer_stride,
+            "layers": list(self._layers),
+            "layer_dims": {str(k): int(v) for k, v in self._layer_dims.items()},
+            "n_features": self._n_features,
+            "seed": self.seed,
+        }
         artifact = CETTRows(
             rows=np.stack(cett_raw, axis=0),
             labels=np.array(train_labels),
@@ -1364,19 +1422,32 @@ class HProbes:
                 "layers": list(self._layers),
                 "layer_dims": {str(k): int(v) for k, v in self._layer_dims.items()},
                 "n_features": self._n_features,
-                "model_fp": fingerprint_model(self.model, self._layers),
+                "model_fp": model_fp,
                 "config": {
-                    "question_key": question_key,
-                    "options_key": options_key,
-                    "answer_key": answer_key,
-                    "answer_cue": answer_cue,
-                    "batch_size": self.batch_size,
-                    "max_tokens": self.max_tokens,
-                    "readout": self.readout,
-                    "label_fn": getattr(label_fn, "__name__", None)
-                    if label_fn is not None
-                    else "default",
+                    key: value
+                    for key, value in config.items()
+                    if key
+                    in {
+                        "question_key",
+                        "options_key",
+                        "answer_key",
+                        "answer_cue",
+                        "batch_size",
+                        "max_tokens",
+                        "readout",
+                        "label_fn",
+                    }
                 },
+                "provenance": collect_provenance(
+                    "extract",
+                    config=config,
+                    data={"n_samples": len(valid_samples), "n_rows": len(cett_raw)},
+                    model=self.model,
+                    tokenizer=self.tokenizer,
+                    device=_model_device_str(self.model),
+                    quantization=self._quantization,
+                    fingerprint=model_fp,
+                ),
             },
         )
         if self._quantization is not None:
@@ -1446,6 +1517,7 @@ class HProbes:
             raise ValueError("fit_on_features requires live-path rows")
         validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
+        self._rows_source = _rows_source_info(artifact)
         if artifact.meta.get("quantization") is not None:
             self._quantization = copy.deepcopy(artifact.meta["quantization"])
         valid_prompts = artifact.prompts
@@ -1926,6 +1998,22 @@ class HProbes:
             raise ValueError("no valid samples — extraction produced zero rows")
         rows = np.stack(cett_ans + cett_other, axis=0)
         n_answer = len(cett_ans)
+        model_fp = fingerprint_model(self.model, self._layers)
+        config = {
+            "mode": "dual-span",
+            "aggregation": aggregation,
+            "question_key": question_key,
+            "response_key": response_key,
+            "answer_tokens_key": answer_tokens_key,
+            "label_key": label_key,
+            "batch_size": self.batch_size,
+            "max_tokens": self.max_tokens,
+            "layer_stride": self.layer_stride,
+            "layers": list(self._layers),
+            "layer_dims": {str(k): int(v) for k, v in self._layer_dims.items()},
+            "n_features": self._n_features,
+            "seed": self.seed,
+        }
         artifact = CETTRows(
             rows=rows,
             labels=np.array(labels_ans + labels_other),
@@ -1947,7 +2035,7 @@ class HProbes:
                 "layers": list(self._layers),
                 "layer_dims": {str(k): int(v) for k, v in self._layer_dims.items()},
                 "n_features": self._n_features,
-                "model_fp": fingerprint_model(self.model, self._layers),
+                "model_fp": model_fp,
                 "config": {
                     "question_key": question_key,
                     "response_key": response_key,
@@ -1956,6 +2044,20 @@ class HProbes:
                     "batch_size": self.batch_size,
                     "max_tokens": self.max_tokens,
                 },
+                "provenance": collect_provenance(
+                    "extract",
+                    config=config,
+                    data={
+                        "n_samples": n_answer,
+                        "n_rows": int(rows.shape[0]),
+                        "n_positive_labels": int(sum(labels_ans)),
+                    },
+                    model=self.model,
+                    tokenizer=self.tokenizer,
+                    device=_model_device_str(self.model),
+                    quantization=self._quantization,
+                    fingerprint=model_fp,
+                ),
             },
         )
         if self._quantization is not None:
@@ -1978,6 +2080,7 @@ class HProbes:
             raise ValueError("fit_on_response_features requires dual-span rows")
         validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
+        self._rows_source = _rows_source_info(artifact)
         if artifact.meta.get("quantization") is not None:
             self._quantization = copy.deepcopy(artifact.meta["quantization"])
         valid_prompts = artifact.prompts
@@ -3126,6 +3229,7 @@ class HProbes:
             "options_key": self._options_key,
             "quantization": self._quantization,
         }
+        out["provenance"] = self._fit_provenance()
 
         if self.save_predictions and self._predictions_:
             out["predictions_file"] = base.name + ".predictions.jsonl"
@@ -3175,6 +3279,59 @@ class HProbes:
         save_file(tensors, sf_path)
 
         return json_path
+
+    def _fit_provenance(self) -> Dict[str, Any]:
+        config = {
+            "solver": self.solver,
+            "solver_used": self.solver_,
+            "l1_C": self.l1_C,
+            "alpha": 1.0 / self.l1_C if self.l1_C else None,
+            "l1_ratio": 1.0,
+            "max_iter": 1000,
+            "tol": 1e-4,
+            "random_state": self.seed,
+            "seed": self.seed,
+            "validation_split": self.validation_split,
+            "top_k": self._top_k_reason["top_k_resolved"] if self._top_k_reason else self.top_k,
+            "top_k_auto": self._top_k_auto,
+            "layer_stride": self.layer_stride,
+            "layers": list(self._layers),
+            "layer_dims": {str(k): int(v) for k, v in self._layer_dims.items()},
+            "n_features": self._n_features,
+            "readout": self.readout,
+            "check_l2": self.check_l2,
+            "stability": self.stability,
+            "correlation": self.correlation,
+            "cluster": self.cluster,
+            "n_h_neurons": self.n_neurons_,
+            "n_iter": _clf_n_iter(self._clf),
+        }
+        data: Dict[str, Any] = {}
+        model_id = getattr(self, "model_id", None)
+        dataset_name = getattr(self, "dataset_name", None)
+        n_samples_used = getattr(self, "n_samples_used", None)
+        if model_id:
+            data["model_name"] = model_id
+        elif self._rows_source and self._rows_source.get("model_name"):
+            data["model_name"] = self._rows_source["model_name"]
+        if dataset_name:
+            data["dataset"] = dataset_name
+        if n_samples_used is not None:
+            data["n_samples"] = n_samples_used
+        model_id = model_id or (self._rows_source.get("model_name") if self._rows_source else None)
+        fingerprint = self._rows_source.get("model_fp") if self._rows_source else None
+        return collect_provenance(
+            "fit",
+            config=config,
+            data=data,
+            parent=self._rows_source or {},
+            model=self.model,
+            tokenizer=self.tokenizer,
+            model_id=model_id,
+            fingerprint=fingerprint,
+            device=_model_device_str(self.model) if self.model is not None else "cpu",
+            quantization=self._quantization,
+        )
 
     @classmethod
     def load(cls, path: str, model: torch.nn.Module, tokenizer) -> "HProbes":
