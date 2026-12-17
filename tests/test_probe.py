@@ -1074,6 +1074,16 @@ class TestExtractRefitEquivalence:
         np.testing.assert_allclose(a._clf.coef_, b._clf.coef_)
         assert a._predictions_ == b._predictions_
 
+    def test_extraction_records_provenance(self):
+        _, _, art = self._pair()
+        prov = art.meta["provenance"]
+        assert prov["role"] == "extract"
+        assert prov["config"]["mode"] == "live"
+        assert prov["config"]["layers"] == list(range(_L))
+        assert prov["config"]["seed"] == 42
+        assert prov["data"]["n_samples"] == len(SAMPLES)
+        assert "scikit-learn" in prov["environment"]["packages"]
+
     def test_top_k_override_only_reselects(self):
         _, b, art = self._pair()
         c = HProbes(MODEL, TOK, l1_C=10)
@@ -1144,6 +1154,19 @@ class TestResponseRefitEquivalence:
         if a._clf is not None:
             np.testing.assert_allclose(a._clf.coef_, b._clf.coef_)
         assert a._predictions_ == b._predictions_
+
+    def test_response_extraction_records_provenance(self):
+        _, _, art = self._pair()
+        prov = art.meta["provenance"]
+        assert prov["role"] == "extract"
+        assert prov["config"]["mode"] == "dual-span"
+        assert prov["config"]["aggregation"] == "mean"
+        assert prov["data"]["n_samples"] == len(self.SAMPLES)
+        assert prov["data"]["n_rows"] == len(art.rows)
+        assert prov["data"]["n_positive_labels"] == sum(
+            0 if s["judge"] else 1 for s in self.SAMPLES
+        )
+        assert "scikit-learn" in prov["environment"]["packages"]
 
     def test_cross_mode_refit_rejected(self):
         _, b_live, art_live = TestExtractRefitEquivalence()._pair()
