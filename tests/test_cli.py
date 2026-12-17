@@ -1016,6 +1016,18 @@ class TestStageCommands:
         )
         assert args["solver"] == "newton-cd"
 
+    def test_check_cli_solver_rejects_unavailable_liblinear(self, monkeypatch):
+        import argparse
+
+        import hprobes.probe as probe_mod
+        from hprobes import cli
+
+        monkeypatch.setattr(probe_mod, "_is_solver_available", lambda solver: solver != "liblinear")
+        with pytest.raises(SystemExit, match="scikit-learn<1.12"):
+            cli._check_cli_solver(argparse.Namespace(solver="liblinear"))
+        cli._check_cli_solver(argparse.Namespace(solver="auto"))
+        cli._check_cli_solver(argparse.Namespace(solver="newton-cd"))
+
     def test_validate_parses(self, monkeypatch):
         args = self._parse(
             monkeypatch,
