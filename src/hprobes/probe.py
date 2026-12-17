@@ -8,6 +8,7 @@ import os
 import re
 import time
 import warnings
+from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -287,14 +288,57 @@ def _resolve_solver(mode: str, units: Optional[int] = None) -> str:
     return mode
 
 
+LEGACY_LIBLINEAR_ERROR = (
+    "solver='liblinear' is not available in this scikit-learn version "
+    "(liblinear was removed in scikit-learn 1.12). For legacy paper reproduction, "
+    "use a pinned environment with scikit-learn<1.12 and the matching hprobes "
+    "release; for new fits use solver='newton-cd' or 'auto'."
+)
+
+
+@lru_cache(maxsize=None)
+def _is_solver_available(solver: str) -> bool:
+    """Probe whether scikit-learn supports ``solver`` for L1 logistic regression."""
+    if solver not in ("liblinear", "saga", "newton-cd"):
+        return True
+    try:
+        from sklearn.linear_model import LogisticRegression as sklearn_lr  # noqa: PLC0415
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            clf = sklearn_lr(solver=solver, l1_ratio=1.0, alpha=1.0, max_iter=5)
+            clf.fit(
+                np.array([[0.0], [1.0], [0.0], [1.0]], dtype=np.float32),
+                np.array([0, 1, 0, 1]),
+            )
+        return True
+    except Exception:
+        return False
+
+
+def _require_solver_available(solver: str) -> None:
+    """Raise a clear migration error when a requested solver is unavailable."""
+    if solver == "auto":
+        return
+    if solver == "liblinear" and not _is_solver_available("liblinear"):
+        raise RuntimeError(LEGACY_LIBLINEAR_ERROR)
+    if solver in ("saga", "newton-cd") and not _is_solver_available(solver):
+        raise RuntimeError(
+            f"solver={solver!r} is not available in this scikit-learn version; "
+            "pin a compatible scikit-learn release or use solver='newton-cd'."
+        )
+
+
 def _fit_logistic(X, y, solver: str, **kwargs):
     """Fit LogisticRegression with a one-shot OverflowError fallback.
 
     ``solver`` arrives pre-resolved ("liblinear", "saga", or "newton-cd"). If
     explicit liblinear overflows (element-count cast inside sklearn), retry
     once with newton-cd and report; an OverflowError under any other explicit
-    solver propagates. Returns ``(clf, solver_used)``.
+    solver propagates. Unavailable legacy solvers raise a clear migration error.
+    Returns ``(clf, solver_used)``.
     """
+    _require_solver_available(solver)
     try:
         clf = LogisticRegression(solver=solver, **kwargs)
         clf.fit(X, y)
@@ -2914,13 +2958,20 @@ class HProbes:
 
         # Random neuron baseline — same N neurons, same probe, same hyperparams
         rand_auroc, rand_bal_acc = None, None
-        if self.n_neurons_ > 0:
+        rand_solver = self.solver_ or "liblinear"
+        baseline_ok = self.n_neurons_ > 0 and _is_solver_available(rand_solver)
+        if self.n_neurons_ > 0 and not baseline_ok:
+            print(
+                f"[hprobes] skipping random baseline: solver {rand_solver!r} is "
+                "not available in this scikit-learn version"
+            )
+        if baseline_ok:
             rng = np.random.RandomState(self.seed + 1)
             top_k = len(self._top_k_idx)
             rand_idx = rng.choice(top_k, size=min(self.n_neurons_, top_k), replace=False)
 
             clf_rand = LogisticRegression(
-                solver=self.solver_ or "liblinear",
+                solver=rand_solver,
                 l1_ratio=1,
                 alpha=1.0 / self.l1_C,
                 max_iter=1000,
@@ -3371,13 +3422,9 @@ class HProbes:
             solver=config.get("solver", "auto"),
         )
 
-        # Reconstruct the LogisticRegression model (solver only matters for refits)
-        probe._clf = LogisticRegression(
-            solver=config.get("solver_used") or "liblinear",
-            l1_ratio=1,
-            alpha=1.0 / config["l1_C"],
-            max_iter=1000,
-        )
+        # Reconstruct a scorer without requiring the fit-time solver (legacy saved
+        # probes may reference liblinear, which was removed in scikit-learn 1.12).
+        probe._clf = LogisticRegression()
         probe.solver_ = config.get("solver_used")
 
         if "clf_coef" in tensors:
@@ -3574,7 +3621,14 @@ class HProbes:
         bal_acc = balanced_accuracy_score(y_arr, preds)
 
         rand_auroc = None
-        if self.n_neurons_ > 0:
+        rand_solver = self.solver_ or "liblinear"
+        baseline_ok = self.n_neurons_ > 0 and _is_solver_available(rand_solver)
+        if self.n_neurons_ > 0 and not baseline_ok:
+            print(
+                f"[hprobes] skipping random baseline: solver {rand_solver!r} is "
+                "not available in this scikit-learn version"
+            )
+        if baseline_ok:
             rng = np.random.RandomState(self.seed + 1)
             rand_idx = rng.choice(
                 self._top_k_idx.shape[0],
@@ -3582,7 +3636,7 @@ class HProbes:
                 replace=False,
             )
             clf_rand = LogisticRegression(
-                solver=self.solver_ or "liblinear",
+                solver=rand_solver,
                 l1_ratio=1,
                 alpha=1.0 / self.l1_C,
                 max_iter=1000,
@@ -3831,7 +3885,14 @@ class HProbes:
             bal_acc = None
 
         rand_auroc = None
-        if self.n_neurons_ > 0:
+        rand_solver = self.solver_ or "liblinear"
+        baseline_ok = self.n_neurons_ > 0 and _is_solver_available(rand_solver)
+        if self.n_neurons_ > 0 and not baseline_ok:
+            print(
+                f"[hprobes] skipping random baseline: solver {rand_solver!r} is "
+                "not available in this scikit-learn version"
+            )
+        if baseline_ok:
             rng = np.random.RandomState(self.seed + 1)
             rand_idx = rng.choice(
                 self._top_k_idx.shape[0],
@@ -3839,7 +3900,7 @@ class HProbes:
                 replace=False,
             )
             clf_rand = LogisticRegression(
-                solver=self.solver_ or "liblinear",
+                solver=rand_solver,
                 l1_ratio=1,
                 alpha=1.0 / self.l1_C,
                 max_iter=1000,
