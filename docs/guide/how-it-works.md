@@ -80,14 +80,37 @@ Gram/Hessian matrix with quadratic feature-memory cost.
 
 Explicit solver options remain available:
 
-- `solver="liblinear"`: legacy paper-reproduction baseline. If liblinear raises
-  `OverflowError` on very large matrices (more than `2**31 - 1` element units,
-  e.g. 27B+ models at all features), the fit retries once with `newton-cd` and
-  records `solver_used="newton-cd"`. Explicit `newton-cd`/`saga` overflow errors
-  propagate.
+- `solver="liblinear"`: **legacy / paper-reproduction baseline only**. It is
+  deprecated in scikit-learn 1.10 and removed in 1.12; hprobes does not fork or
+  vendor liblinear. If liblinear raises `OverflowError` on very large matrices
+  (more than `2**31 - 1` element units, e.g. 27B+ models at all features), the
+  fit retries once with `newton-cd` and records `solver_used="newton-cd"`.
+  Explicit `newton-cd`/`saga` overflow errors propagate.
 - `solver="saga"`: explicit stochastic-average-gradient comparison solver.
   It is not used by `auto` and is not an overflow fallback.
 - `solver="newton-cd"`: explicit newton-cd.
+
+##### Reproducing liblinear-era probes
+
+For new work use the default `newton-cd`. To reproduce published probes that
+were fitted with liblinear, pin a compatible environment instead of relying on
+future scikit-learn versions:
+
+```bash
+# example pinned legacy reproduction environment
+uv venv legacy-env --python 3.12
+uv pip install --python legacy-env "scikit-learn==1.10.0" \
+  "git+https://github.com/huseyincavusbi/hprobes.git@<hprobes-commit>"
+legacy-env/bin/hprobes fit --solver liblinear --features features ...
+```
+
+Pin the hprobes release/commit, `scikit-learn<1.12` (1.10.x/1.11), model and
+tokenizer revisions, and dataset snapshot. Provenance records (see below) make
+those versions explicit. On scikit-learn versions where liblinear is
+unavailable, explicit `--solver liblinear` fails with a clear migration error
+pointing to this pinned setup. Saved probe JSONs with
+`config.solver_used="liblinear"` remain loadable and scoreable from their
+stored coefficients; only new fits require an available solver.
 
 **Sparsity/result caveats**: at equal `C`, different solvers can select
 different margin neurons and densities (saga is substantially denser than

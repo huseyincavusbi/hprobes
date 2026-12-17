@@ -1492,6 +1492,45 @@ class TestSolverFallback:
         assert prov["parent"]["extract_provenance_sha256"]
         assert "scikit-learn" in prov["environment"]["packages"]
 
+    def test_legacy_liblinear_probe_loads_and_scores_when_solver_unavailable(
+        self, tmp_path, monkeypatch
+    ):
+        import hprobes.probe as probe_mod
+
+        p = HProbes(MODEL, TOK, l1_C=10, solver="liblinear")
+        p.fit(SAMPLES, options_key="options", answer_key="answer")
+        p.score()
+        base = str(tmp_path / "legacy_probe")
+        p.save(base)
+        monkeypatch.setattr(probe_mod, "_is_solver_available", lambda solver: solver != "liblinear")
+        loaded = HProbes.load(base, MODEL, TOK)
+        assert loaded.solver_ == "liblinear"
+        assert loaded.h_neurons_ == p.h_neurons_
+        np.testing.assert_allclose(loaded._clf.coef_, p._clf.coef_)
+        result = loaded.score_on(SAMPLES, options_key="options", answer_key="answer")
+        assert "auroc" in result
+        assert "balanced_accuracy" in result
+        assert result["random_baseline_auroc"] is None
+
+    def test_explicit_liblinear_fit_raises_clear_error_when_unavailable(self, monkeypatch):
+        import hprobes.probe as probe_mod
+        from hprobes.probe import LEGACY_LIBLINEAR_ERROR
+
+        monkeypatch.setattr(probe_mod, "_is_solver_available", lambda solver: solver != "liblinear")
+        p = HProbes(MODEL, TOK, l1_C=10, solver="liblinear")
+        with pytest.raises(RuntimeError) as exc_info:
+            p.fit(SAMPLES, options_key="options", answer_key="answer")
+        assert str(exc_info.value) == LEGACY_LIBLINEAR_ERROR
+        assert "scikit-learn<1.12" in str(exc_info.value)
+
+    def test_auto_fit_uses_newton_cd_when_liblinear_unavailable(self, monkeypatch):
+        import hprobes.probe as probe_mod
+
+        monkeypatch.setattr(probe_mod, "_is_solver_available", lambda solver: solver != "liblinear")
+        p = HProbes(MODEL, TOK, l1_C=10)  # auto
+        p.fit(SAMPLES, options_key="options", answer_key="answer")
+        assert p.solver_ == "newton-cd"
+
     def test_save_load_newton_cd_probe(self, tmp_path):
         p = HProbes(MODEL, TOK, l1_C=10, solver="newton-cd")
         p.fit(SAMPLES, options_key="options", answer_key="answer")

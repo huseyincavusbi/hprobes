@@ -864,6 +864,15 @@ def _pick_random_neurons(
     return random_neurons
 
 
+def _check_cli_solver(args: argparse.Namespace) -> None:
+    from hprobes.probe import _require_solver_available
+
+    try:
+        _require_solver_available(getattr(args, "solver", "auto"))
+    except RuntimeError as exc:
+        raise SystemExit(f"hprobes: {exc}") from exc
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     from hprobes import HProbes, __version__
 
@@ -872,6 +881,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         f"\nhprobes v{__version__}  |  model: {args.model}  |  samples: {'all' if args.samples == -1 else args.samples}"
     )
     print(sep)
+    _check_cli_solver(args)
 
     samples = load_samples(args.data, args.samples)
     grid = getattr(args, "l1_c_grid", None)
@@ -1374,6 +1384,7 @@ def cmd_fit(args: argparse.Namespace) -> None:
     sep = "─" * 68
     print(f"\nhprobes v{__version__}  |  fit  |  features: {args.features}")
     print(sep)
+    _check_cli_solver(args)
     artifact = load_rows(args.features)
     validate_fit_metadata(artifact)
     meta = artifact.meta
@@ -2045,6 +2056,7 @@ def cmd_responses(args: argparse.Namespace) -> None:
         f"\nhprobes v{__version__}  |  model: {args.model}  |  samples: {args.samples}  |  mode: responses"
     )
     print(sep)
+    _check_cli_solver(args)
 
     samples = load_samples(args.data, args.samples)
 
@@ -2516,10 +2528,11 @@ def _add_common_probe_args(p):
         dest="solver",
         help=(
             "L1 fit solver. 'auto' uses newton-cd (recommended default); explicit "
-            "'liblinear' keeps the legacy solver with a one-shot newton-cd fallback on "
-            "OverflowError; 'saga' forces saga (comparison/legacy); 'newton-cd' uses "
-            "scikit-learn>=1.10's Newton coordinate-descent solver explicitly "
-            "(default: auto)"
+            "'liblinear' is the legacy/paper-reproduction baseline (removed in "
+            "scikit-learn 1.12; pin scikit-learn<1.12 for reproduction) with a "
+            "one-shot newton-cd fallback on OverflowError; 'saga' forces saga "
+            "(comparison/legacy); 'newton-cd' uses scikit-learn>=1.10's Newton "
+            "coordinate-descent solver explicitly (default: auto)"
         ),
     )
     p.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
@@ -2870,7 +2883,10 @@ def main() -> None:
         choices=["auto", "liblinear", "saga", "newton-cd"],
         default="auto",
         dest="solver",
-        help="L1 fit solver: auto (newton-cd), liblinear, saga, newton-cd (default: auto)",
+        help=(
+            "L1 fit solver: auto (newton-cd), liblinear (legacy; requires "
+            "scikit-learn<1.12), saga, newton-cd (default: auto)"
+        ),
     )
     fit_p.add_argument(
         "--no-predictions",
