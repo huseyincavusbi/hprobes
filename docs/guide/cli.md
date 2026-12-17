@@ -133,7 +133,7 @@ hprobes extract \
   --output features/triviaqa_2k
 ```
 
-Writes `<output>.npz` (rows, labels, Welford stats) and `<output>.json` (prompts, ground truth, samples, metadata). Open-ended runs also write response sidecars (`<output>.faithful.responses.jsonl`, etc.).
+Writes `<output>.npz` (rows, labels, Welford stats) and `<output>.json` (prompts, ground truth, samples, metadata). Open-ended runs also write response sidecars (`<output>.faithful.responses.jsonl`, etc.). The rows JSON includes a `meta.provenance` record (code/environment/model/data/extraction settings) for reproducibility; see [How It Works](how-it-works.md#experiment-provenance).
 
 Key arguments: `--mcq` / `--format` for live-path extraction, `--consistency-samples`, `--max-new-tokens`, `--judge`, `--chat-template`, `--layer-stride`, `--batch-size`, `--gen-batch-size`, `--seed`, and model-loading options including `--load-in-4bit` / `--bnb-compute-dtype`. Row metadata records the model, dataset, layer layout, answer key, chat-template flag, generation budget, and quantization config (`meta.quantization`) when applicable.
 
@@ -149,7 +149,7 @@ hprobes fit \
   --output results/triviaqa_2k
 ```
 
-Supports `--l1-c`, `--top-k`, `--validation-split`, `--seed`, `--solver` (`auto`, `liblinear`, `saga`, `newton-cd`), `--l2`, `--stability`, `--stability-n-jobs`, `--correlation`, `--cluster`, and `--no-predictions`. Writes `<output>.json`, `<output>.safetensors`, and `<output>.predictions.jsonl`.
+Supports `--l1-c`, `--top-k`, `--validation-split`, `--seed`, `--solver` (`auto`, `liblinear`, `saga`, `newton-cd`), `--l2`, `--stability`, `--stability-n-jobs`, `--correlation`, `--cluster`, and `--no-predictions`. Writes `<output>.json`, `<output>.safetensors`, and `<output>.predictions.jsonl`. The probe JSON includes a top-level `provenance` record (fit settings, solver, dependency versions, and parent rows provenance summary).
 
 ### Parallel L1 C-grid
 
@@ -178,7 +178,7 @@ hprobes validate \
   --causal-samples 100
 ```
 
-Uses the validation samples and generation budget saved in the probe metadata. Supports `--alphas`, `--causal-samples`, `--causal-seeds`, `--random-baseline`, `--max-new-tokens`, and optional `--load-in-4bit` / `--bnb-compute-dtype` (CPU/MPS/CUDA/ROCm). Updates `<probe>.json` with the `causal_validation` results (plus `validation_quantization` when validated on a quantized model).
+Uses the validation samples and generation budget saved in the probe metadata. Supports `--alphas`, `--causal-samples`, `--causal-seeds`, `--random-baseline`, `--max-new-tokens`, and optional `--load-in-4bit` / `--bnb-compute-dtype` (CPU/MPS/CUDA/ROCm). Updates `<probe>.json` with the `causal_validation` results (plus `validation_quantization` when validated on a quantized model, and `validation_provenance` with the validation model/environment/settings).
 
 ## `hprobes moe`
 
