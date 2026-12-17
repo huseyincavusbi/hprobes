@@ -2515,10 +2515,10 @@ def _add_common_probe_args(p):
         default="auto",
         dest="solver",
         help=(
-            "L1 fit solver. 'auto' keeps liblinear and falls back to saga only when "
-            "the matrix exceeds liblinear's int32 element ceiling; 'saga' forces the "
-            "fallback; 'newton-cd' uses scikit-learn>=1.10's Newton coordinate-descent "
-            "solver (approx-equal, not bit-identical; record it in comparisons) "
+            "L1 fit solver. 'auto' uses newton-cd (recommended default); explicit "
+            "'liblinear' keeps the legacy solver with a one-shot newton-cd fallback on "
+            "OverflowError; 'saga' forces saga (comparison/legacy); 'newton-cd' uses "
+            "scikit-learn>=1.10's Newton coordinate-descent solver explicitly "
             "(default: auto)"
         ),
     )
@@ -2870,7 +2870,7 @@ def main() -> None:
         choices=["auto", "liblinear", "saga", "newton-cd"],
         default="auto",
         dest="solver",
-        help="L1 fit solver: auto, liblinear, saga, newton-cd (default: auto)",
+        help="L1 fit solver: auto (newton-cd), liblinear, saga, newton-cd (default: auto)",
     )
     fit_p.add_argument(
         "--no-predictions",
