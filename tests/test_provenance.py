@@ -10,6 +10,7 @@ import torch
 from hprobes.provenance import (
     PROVENANCE_SCHEMA_VERSION,
     collect_provenance,
+    file_sha256,
     merge_provenance,
 )
 
@@ -52,6 +53,13 @@ def test_collect_provenance_is_json_serializable_and_has_expected_sections():
     assert "numpy" in prov["environment"]["packages"]
     encoded = json.dumps(prov)
     assert "supersecret" not in encoded
+
+
+def test_file_sha256_hashes_file_and_missing_returns_none(tmp_path):
+    path = tmp_path / "data.txt"
+    path.write_text("hello")
+    assert file_sha256(path) == ("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    assert file_sha256(tmp_path / "missing.txt") is None
 
 
 def test_include_all_packages_adds_installed_distributions():

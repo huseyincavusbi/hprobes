@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import platform
 import subprocess
@@ -67,6 +68,18 @@ def _hprobes_version() -> Optional[str]:
         return __version__
     except Exception:
         return _package_version("hprobes")
+
+
+def file_sha256(path: Any, *, chunk_size: int = 1 << 20) -> Optional[str]:
+    """Return the SHA-256 hex digest of a local file, or None if it cannot be read."""
+    try:
+        digest = hashlib.sha256()
+        with open(Path(path), "rb") as fh:
+            for chunk in iter(lambda: fh.read(chunk_size), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except Exception:
+        return None
 
 
 def _installed_packages() -> Dict[str, str]:

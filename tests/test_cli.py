@@ -1273,6 +1273,7 @@ class TestStageCommands:
         prov = doc["meta"]["provenance"]
         assert prov["role"] == "extract"
         assert prov["data"]["dataset_name"] == "data.jsonl"
+        assert len(prov["data"]["dataset_sha256"]) == 64
         assert prov["data"]["samples_requested"] == 4
         assert prov["data"]["samples_used"] == 4
         assert prov["config"]["mode"] == "open-ended"

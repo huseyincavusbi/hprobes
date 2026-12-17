@@ -1206,7 +1206,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
     import torch as _torch
 
     from hprobes import HProbes, __version__
-    from hprobes.provenance import collect_provenance, merge_provenance
+    from hprobes.provenance import collect_provenance, file_sha256, merge_provenance
     from hprobes.rows import save_rows
 
     sep = "─" * 68
@@ -1327,6 +1327,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
         data={
             "dataset": str(args.data),
             "dataset_name": Path(args.data).name,
+            "dataset_sha256": file_sha256(args.data),
             "samples_requested": args.samples,
             "samples_loaded": samples_loaded,
             "samples_used": len(samples),
