@@ -1464,6 +1464,35 @@ class TestSolverFallback:
         assert data["config"]["solver"] == "saga"
         assert data["config"]["solver_used"] == "saga"
 
+    def test_save_records_fit_provenance(self, tmp_path):
+        p = HProbes(MODEL, TOK, l1_C=10, solver="newton-cd")
+        p.fit(SAMPLES, options_key="options", answer_key="answer")
+        p.model_id = "toy/model"
+        p.dataset_name = "toy.parquet"
+        p.n_samples_used = len(SAMPLES)
+        json_path = p.save(str(tmp_path / "probe"))
+        data = json.loads(Path(json_path).read_text())
+        prov = data["provenance"]
+        assert prov["role"] == "fit"
+        assert prov["config"]["solver"] == "newton-cd"
+        assert prov["config"]["solver_used"] == "newton-cd"
+        assert prov["config"]["l1_C"] == 10
+        assert prov["config"]["alpha"] == pytest.approx(0.1)
+        assert prov["config"]["l1_ratio"] == 1.0
+        assert prov["config"]["max_iter"] == 1000
+        assert prov["config"]["tol"] == 1e-4
+        assert prov["config"]["seed"] == 42
+        assert prov["config"]["validation_split"] == pytest.approx(0.2)
+        assert prov["config"]["n_h_neurons"] == p.n_neurons_
+        assert prov["config"]["n_iter"]
+        assert prov["data"]["model_name"] == "toy/model"
+        assert prov["data"]["dataset"] == "toy.parquet"
+        assert prov["data"]["n_samples"] == len(SAMPLES)
+        assert prov["parent"]["mode"] == "live"
+        assert prov["parent"]["n_samples"] == len(SAMPLES)
+        assert prov["parent"]["extract_provenance_sha256"]
+        assert "scikit-learn" in prov["environment"]["packages"]
+
     def test_save_load_newton_cd_probe(self, tmp_path):
         p = HProbes(MODEL, TOK, l1_C=10, solver="newton-cd")
         p.fit(SAMPLES, options_key="options", answer_key="answer")
