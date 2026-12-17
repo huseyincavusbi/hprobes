@@ -276,20 +276,24 @@ def _liblinear_units(X) -> int:
     return int(np.count_nonzero(X))
 
 
-def _resolve_solver(mode: str, units: int) -> str:
-    """Resolve ``auto`` against liblinear's int32 element ceiling (#47)."""
+def _resolve_solver(mode: str, units: Optional[int] = None) -> str:
+    """Resolve ``auto`` to the default L1 solver, ``newton-cd``.
+
+    Explicit solver names pass through unchanged. ``units`` is accepted for
+    backwards compatibility and ignored.
+    """
     if mode == "auto":
-        return "saga" if units > _LIBLINEAR_INT32_CEILING else "liblinear"
+        return "newton-cd"
     return mode
 
 
 def _fit_logistic(X, y, solver: str, **kwargs):
-    """Fit LogisticRegression with a one-shot OverflowError fallback (#47).
+    """Fit LogisticRegression with a one-shot OverflowError fallback.
 
     ``solver`` arrives pre-resolved ("liblinear", "saga", or "newton-cd"). If
-    liblinear overflows (element-count cast inside sklearn), retry once with
-    saga and report; an OverflowError under any other explicit solver
-    propagates. Returns ``(clf, solver_used)``.
+    explicit liblinear overflows (element-count cast inside sklearn), retry
+    once with newton-cd and report; an OverflowError under any other explicit
+    solver propagates. Returns ``(clf, solver_used)``.
     """
     try:
         clf = LogisticRegression(solver=solver, **kwargs)
@@ -298,10 +302,10 @@ def _fit_logistic(X, y, solver: str, **kwargs):
     except OverflowError as e:
         if solver != "liblinear":
             raise
-        print(f"[hprobes] liblinear overflow ({e}) -- retrying with 'saga' (#47)")
-        clf = LogisticRegression(solver="saga", **kwargs)
+        print(f"[hprobes] liblinear overflow ({e}) -- retrying with 'newton-cd'")
+        clf = LogisticRegression(solver="newton-cd", **kwargs)
         clf.fit(X, y)
-        return clf, "saga"
+        return clf, "newton-cd"
 
 
 def _validate_l1_c_values(l1_c_values) -> List[float]:
@@ -591,10 +595,7 @@ def _run_stability_check(
 
     n_samples = X_train.shape[0]
     requested_solver = "liblinear" if solver is None else solver
-    if requested_solver == "auto":
-        effective_solver = _resolve_solver("auto", _liblinear_units(X_train))
-    else:
-        effective_solver = requested_solver
+    effective_solver = _resolve_solver(requested_solver)
 
     def _fit_one(seed_offset: int):
         idx = np.random.RandomState(base_seed + seed_offset).choice(
@@ -1224,13 +1225,9 @@ class HProbes:
             strict=self.strict_memory,
             n_fits=grid_n_fits,
         )
-        solver_used = _resolve_solver(self.solver, _liblinear_units(X_train))
-        if self.solver == "auto" and solver_used != "liblinear":
-            print(
-                f"[hprobes] solver auto->{solver_used}: "
-                f"{_liblinear_units(X_train):,} element units exceed liblinear's "
-                f"int32 ceiling ({_LIBLINEAR_INT32_CEILING:,})"
-            )
+        solver_used = _resolve_solver(self.solver)
+        if self.solver == "auto":
+            print(f"[hprobes] solver auto->{solver_used}")
         return {
             "mode": mode,
             "X_train": X_train,
@@ -1626,13 +1623,9 @@ class HProbes:
             correlation=self.correlation,
             strict=self.strict_memory,
         )
-        solver_used = _resolve_solver(self.solver, _liblinear_units(X_train))
-        if self.solver == "auto" and solver_used != "liblinear":
-            print(
-                f"[hprobes] solver auto->{solver_used}: "
-                f"{_liblinear_units(X_train):,} element units exceed liblinear's "
-                f"int32 ceiling ({_LIBLINEAR_INT32_CEILING:,})"
-            )
+        solver_used = _resolve_solver(self.solver)
+        if self.solver == "auto":
+            print(f"[hprobes] solver auto->{solver_used}")
         n_classes = len(np.unique(y_train))
         if n_classes < 2:
             self._mark_single_class()
@@ -2190,13 +2183,9 @@ class HProbes:
             correlation=self.correlation,
             strict=self.strict_memory,
         )
-        solver_used = _resolve_solver(self.solver, _liblinear_units(X_train))
-        if self.solver == "auto" and solver_used != "liblinear":
-            print(
-                f"[hprobes] solver auto->{solver_used}: "
-                f"{_liblinear_units(X_train):,} element units exceed liblinear's "
-                f"int32 ceiling ({_LIBLINEAR_INT32_CEILING:,})"
-            )
+        solver_used = _resolve_solver(self.solver)
+        if self.solver == "auto":
+            print(f"[hprobes] solver auto->{solver_used}")
         n_classes = len(np.unique(y_train))
         if n_classes < 2:
             self._mark_single_class()

@@ -68,37 +68,40 @@ bitsandbytes NF4 4-bit weights with `--load-in-4bit` (optional extra:
 and quantization metadata is persisted in row and probe JSON (`config.quantization`).
 Quantized runs are an experimental low-VRAM option and are not bit-identical to bf16/fp16.
 
-#### Large-matrix solver fallback (#47)
+#### Solver default and legacy paths (#96)
 
-liblinear casts element counts to 32-bit integers, so matrices with more than
-`2**31 - 1` nonzero units raise `OverflowError` at fit time (this bites 27B+
-models at all-features covering ~1M+ features). With `solver="auto"` (the
-default), the probe pre-checks the exact quantity liblinear checks and routes
-to `saga` — the only other L1-capable solver — only when the ceiling would be
-exceeded; below it, behavior stays byte-identical (liblinear). A residual
-`OverflowError` under `auto` triggers one logged retry with `saga`. Explicit
-`solver="saga"` is also available, e.g. to run a whole grid single-solver.
-Explicit `solver="newton-cd"` opts into scikit-learn >= 1.10's Newton
-coordinate-descent L1 solver (the recommended replacement for deprecated
-liblinear; currently opt-in — `auto` behavior is unchanged). Use one solver
-consistently within a comparison and record `config.solver_used`.
+With `solver="auto"` (the default), the probe uses **`newton-cd`**, scikit-learn
+1.10's Newton coordinate-descent L1 solver (requires scikit-learn >= 1.10). It
+is the recommended replacement for deprecated `liblinear`, handles all
+`l1_ratio` values, and avoids liblinear's 32-bit element ceiling; it is also
+the right regime for H-Neuron matrices where `n_features >> n_samples`.
+`newton-cd-gram` is not selected automatically because it constructs a full
+Gram/Hessian matrix with quadratic feature-memory cost.
 
-**Sparsity/result caveats** (measured on GPT-2 + MedQA and ESM-2 650M masked
-residues): at equal `C`, saga recovers ~99% of liblinear's selected neurons but
-yields a ~5× denser set; probe AUROC is statistically indistinguishable
-(paired bootstrap CI spans zero). Matching liblinear's set density needs a
-`C` retune (~half, dataset-dependent), and even then the exact sets differ at
-the margins. Fit time is ~5× slower at realistic matrix sizes. **Never mix
-solvers within one comparison** (grid/table/claim) — use `solver="saga"` for
-all cells or `liblinear` for all cells; the effective solver is recorded in
-saved metadata (`config.solver_used`). Stability bootstrap refits use the same
-effective solver as the main fit (with the existing OverflowError fallback);
-the stability result records `solver`, `solver_used`, and
-`solvers_used_per_run`. At the default tolerance (`tol=1e-4`),
-saga may exhaust `max_iter=1000` and emit a `ConvergenceWarning` while still
-returning an approximately-equal solution — a budget limit of the optimizer,
-not a failure (no int32 ceiling exists on saga's path); budget tuning is
-deferred until real above-ceiling (2³¹ units) runs provide evidence.
+Explicit solver options remain available:
+
+- `solver="liblinear"`: legacy paper-reproduction baseline. If liblinear raises
+  `OverflowError` on very large matrices (more than `2**31 - 1` element units,
+  e.g. 27B+ models at all features), the fit retries once with `newton-cd` and
+  records `solver_used="newton-cd"`. Explicit `newton-cd`/`saga` overflow errors
+  propagate.
+- `solver="saga"`: explicit stochastic-average-gradient comparison solver.
+  It is not used by `auto` and is not an overflow fallback.
+- `solver="newton-cd"`: explicit newton-cd.
+
+**Sparsity/result caveats**: at equal `C`, different solvers can select
+different margin neurons and densities (saga is substantially denser than
+liblinear/newton-cd on dense high-dimensional matrices; liblinear and
+newton-cd agree closely at moderate C but can diverge at high C or tiny
+samples). **Never mix solvers within one comparison** (grid/table/claim) — use
+one explicit solver (or keep `auto`, which resolves to `newton-cd`) for all
+cells, and record the effective solver in saved metadata
+(`config.solver_used`). Stability bootstrap refits use the same effective
+solver as the main fit (with the one-shot liblinear→newton-cd fallback); the
+stability result records `solver`, `solver_used`, and `solvers_used_per_run`.
+At the default tolerance (`tol=1e-4`), saga may exhaust `max_iter=1000` and
+emit a `ConvergenceWarning` while still returning an approximate solution —
+a budget limit of the optimizer, not a failure.
 
 ### 4. Causal Validation
 

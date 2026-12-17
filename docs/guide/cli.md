@@ -41,7 +41,7 @@ hprobes run \
 | `--bnb-compute-dtype` | `auto` | Compute dtype for `--load-in-4bit`: `auto`, `float16`, `bfloat16` |
 | `--attn-implementation` | `auto` | Attention implementation: `auto`, `eager`, `sdpa`, `flash_attention_2` |
 | `--l1-c` | `0.5` | Inverse L1 regularisation strength (Python API default is `0.01`) |
-| `--solver` | `auto` | L1 fit solver: `auto`, `liblinear`, `saga`, `newton-cd` (`newton-cd` is opt-in and requires scikit-learn >= 1.10) |
+| `--solver` | `auto` | L1 fit solver: `auto` (uses `newton-cd`), `liblinear`, `saga`, `newton-cd` (`newton-cd` requires scikit-learn >= 1.10; explicit `liblinear` overflow retries with `newton-cd`) |
 | `--l1-c-grid` | — | Comma-separated positive C values to fit in parallel; reports all C results and runs causal validation only on the selected C |
 | `--l1-jobs` | `1` | Parallel CPU jobs for `--l1-c-grid` (memmapped features, one BLAS thread per worker) |
 | `--seed` | `42` | Random seed |
@@ -149,7 +149,7 @@ hprobes fit \
   --output results/triviaqa_2k
 ```
 
-Supports `--l1-c`, `--top-k`, `--validation-split`, `--seed`, `--solver` (`auto`, `liblinear`, `saga`, `newton-cd`), `--l2`, `--stability`, `--stability-n-jobs`, `--correlation`, `--cluster`, and `--no-predictions`. Writes `<output>.json`, `<output>.safetensors`, and `<output>.predictions.jsonl`. The probe JSON includes a top-level `provenance` record (fit settings, solver, dependency versions, and parent rows provenance summary).
+Supports `--l1-c`, `--top-k`, `--validation-split`, `--seed`, `--solver` (`auto` → `newton-cd`, `liblinear`, `saga`, `newton-cd`), `--l2`, `--stability`, `--stability-n-jobs`, `--correlation`, `--cluster`, and `--no-predictions`. Writes `<output>.json`, `<output>.safetensors`, and `<output>.predictions.jsonl`. The probe JSON includes a top-level `provenance` record (fit settings, solver, dependency versions, and parent rows provenance summary).
 
 ### Parallel L1 C-grid
 
