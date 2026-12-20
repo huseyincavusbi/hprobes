@@ -469,6 +469,42 @@ class MoECapture:
         return self.sketch.summary()
 
 
+def moe_experts_module(block: torch.nn.Module) -> torch.nn.Module:
+    """Return the routed-experts module for a decoder block.
+
+    Supports the two layouts seen in transformers:
+    - ``block.mlp.experts`` (OLMoE / Qwen2Moe / Qwen3.5MoE style)
+    - ``block.experts`` alongside a dense ``block.mlp`` (Gemma 4 MoE style)
+    """
+    for candidate in (
+        getattr(block, "experts", None),
+        getattr(getattr(block, "mlp", None), "experts", None),
+    ):
+        if candidate is not None and hasattr(candidate, "down_proj"):
+            return candidate
+    raise ValueError(
+        "no routed-experts module found on block (expected block.experts or block.mlp.experts)"
+    )
+
+
+def moe_shared_down_proj(block: torch.nn.Module):
+    """Return the always-on/shared FFN down_proj for a block, if present.
+
+    Qwen2Moe/Qwen3.5-style blocks expose ``mlp.shared_expert.down_proj``;
+    Gemma 4 MoE blocks keep a dense ``block.mlp`` branch alongside
+    ``block.experts``, which is treated as the shared/always-on FFN here.
+    """
+    mlp = getattr(block, "mlp", None)
+    if mlp is None:
+        return None
+    shared = getattr(getattr(mlp, "shared_expert", None), "down_proj", None)
+    if shared is not None:
+        return shared
+    if getattr(mlp, "experts", None) is None:
+        return getattr(mlp, "down_proj", None)
+    return None
+
+
 class SharedExpertCapture:
     """Read-only capture of an always-on (shared) expert's activation.
 
@@ -477,11 +513,15 @@ class SharedExpertCapture:
     replay: the module's own forward runs untouched and we only observe it.
     Hooks ``mlp.shared_expert.down_proj`` (input = pre-down_proj activation)
     and, when present, ``mlp.shared_expert_gate`` (output -> sigmoid gate).
+    Gemma 4 MoE blocks expose their always-on dense branch directly as
+    ``block.mlp.down_proj`` (no ``shared_expert`` wrapper).
     """
 
     def __init__(self, mlp: torch.nn.Module, layer: int):
         self.layer = layer
         self._down = getattr(getattr(mlp, "shared_expert", None), "down_proj", None)
+        if self._down is None and getattr(mlp, "experts", None) is None:
+            self._down = getattr(mlp, "down_proj", None)
         self._gate_mod = getattr(mlp, "shared_expert_gate", None)
         self.acts: Optional[torch.Tensor] = None
         self.gates: Optional[torch.Tensor] = None
@@ -537,7 +577,7 @@ def moe_col_norms(model: torch.nn.Module, layers: List[int]) -> Dict[Tuple[int, 
     blocks = _get_transformer_layers(model)
     out: Dict[Tuple[int, int], torch.Tensor] = {}
     for layer_idx in layers:
-        experts = blocks[layer_idx].mlp.experts
+        experts = moe_experts_module(blocks[layer_idx])
         W = experts.down_proj.detach().float()
         if W.device.type == "meta":
             raise ValueError("meta-device experts not supported for col norms")
@@ -1164,7 +1204,7 @@ def fit_moe_probe(
 # Frozen MoE rows artifact + feature-name utilities (#103)
 # ---------------------------------------------------------------------------
 
-MOE_ROWS_SCHEMA = "hprobes-moe-rows-v1"
+MOE_ROWS_SCHEMA = "hprobes-moe-rows-v2"
 
 
 def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
@@ -1186,6 +1226,7 @@ def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
     gates_parts: List[np.ndarray] = []
     routing_parts: List[np.ndarray] = []
     act_offset = 0
+    gate_offset = 0
     routing_offset = 0
     feat_entries: List[List[Dict[str, Any]]] = []
     routing_specs: List[Dict[str, Any]] = []
@@ -1204,19 +1245,21 @@ def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
             )
             if a.ndim == 1:
                 a = a[None, :]
-            acts_parts.append(a)
-            gates_parts.append(g.reshape(-1))
+            g = g.reshape(-1)
+            acts_parts.append(a.reshape(-1))
+            gates_parts.append(g)
             row_entries.append(
                 {
                     "layer": layer,
                     "expert": expert if isinstance(expert, str) else int(expert),
                     "act_start": int(act_offset),
-                    "act_len": int(a.shape[0]),
-                    "gate_start": int(act_offset),
+                    "act_shape": [int(x) for x in a.shape],
+                    "gate_start": int(gate_offset),
                     "tokens": [int(t) for t in tokens],
                 }
             )
-            act_offset += int(a.shape[0])
+            act_offset += int(a.size)
+            gate_offset += int(g.size)
         feat_entries.append(row_entries)
         r = artifact.routings[ri]
         arr = np.asarray(r.detach().cpu().numpy() if hasattr(r, "detach") else r, dtype=np.int64)
@@ -1230,8 +1273,7 @@ def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
         acts_arr = np.concatenate(acts_parts, axis=0).astype(np.float32)
         gates_arr = np.concatenate(gates_parts, axis=0).astype(np.float32)
     else:
-        d_ff = int(artifact.capture_meta.get("intermediate_dim") or 0)
-        acts_arr = np.zeros((0, d_ff), dtype=np.float32)
+        acts_arr = np.zeros((0,), dtype=np.float32)
         gates_arr = np.zeros((0,), dtype=np.float32)
     routings_arr = (
         np.concatenate(routing_parts).astype(np.int64)
@@ -1298,10 +1340,14 @@ def load_moe_rows(base_path: str) -> "_MoEFeatures":
             else:
                 key = (int(ent["layer"]), int(expert))
             start = int(ent["act_start"])
-            length = int(ent["act_len"])
+            shape = [int(x) for x in ent["act_shape"]]
+            n_rows = shape[0]
+            n_elems = 1
+            for dim in shape:
+                n_elems *= dim
             gstart = int(ent["gate_start"])
-            a = _t.from_numpy(acts[start : start + length].copy())
-            g = _t.from_numpy(gates[gstart : gstart + length].copy())
+            a = _t.from_numpy(acts[start : start + n_elems].reshape(shape).copy())
+            g = _t.from_numpy(gates[gstart : gstart + n_rows].copy())
             feat[key] = ([int(t) for t in ent["tokens"]], a, g)
         feats.append(feat)
 

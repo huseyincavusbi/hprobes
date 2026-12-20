@@ -2294,6 +2294,7 @@ class HProbes:
             MoECapture,
             SharedExpertCapture,
             _MoEFeatures,
+            moe_experts_module,
         )
 
         if score not in _MOE_SCORES:
@@ -2310,7 +2311,7 @@ class HProbes:
         self._letter_ids = self._get_letter_ids(space_prefixed=True)
         self._answer_cue = "\n\nAnswer:"
         self._layer_dims = {
-            li: int(blocks[li].mlp.experts.down_proj.shape[2]) for li in self._layers
+            li: int(moe_experts_module(blocks[li]).down_proj.shape[2]) for li in self._layers
         }
         self._intermediate_dim = self._layer_dims[self._layers[0]]
 
@@ -2319,7 +2320,7 @@ class HProbes:
         handles = []
         num_experts = None
         for li in self._layers:
-            experts_mod = blocks[li].mlp.experts
+            experts_mod = moe_experts_module(blocks[li])
             num_experts = int(experts_mod.down_proj.shape[0])
             cap = MoECapture(num_experts=num_experts, layer=li)
             handles.append(cap.attach(experts_mod))
@@ -2464,6 +2465,7 @@ class HProbes:
             MoECapture,
             SharedExpertCapture,
             _MoEFeatures,
+            moe_experts_module,
         )
         from .cett import _get_transformer_layers
 
@@ -2474,7 +2476,7 @@ class HProbes:
             layers = list(range(len(blocks)))
         self._layers = list(layers)
         self._layer_dims = {
-            li: int(blocks[li].mlp.experts.down_proj.shape[2]) for li in self._layers
+            li: int(moe_experts_module(blocks[li]).down_proj.shape[2]) for li in self._layers
         }
         self._intermediate_dim = self._layer_dims[self._layers[0]]
 
@@ -2483,7 +2485,7 @@ class HProbes:
         handles = []
         num_experts = None
         for li in self._layers:
-            experts_mod = blocks[li].mlp.experts
+            experts_mod = moe_experts_module(blocks[li])
             num_experts = int(experts_mod.down_proj.shape[0])
             cap = MoECapture(num_experts=num_experts, layer=li)
             handles.append(cap.attach(experts_mod))
@@ -2819,7 +2821,7 @@ class HProbes:
         ``seed`` controls the random control's draws.
         """
         from .cett import _get_transformer_layers
-        from .moe import MoECapture
+        from .moe import MoECapture, moe_experts_module
         from .routing import dose_rows, frequency_sampled_experts, match_donors
 
         import torch as _t
@@ -2835,7 +2837,7 @@ class HProbes:
         captures = {}
         handles = []
         for li in self._layers:
-            experts_mod = blocks[li].mlp.experts
+            experts_mod = moe_experts_module(blocks[li])
             cap = MoECapture(num_experts=int(experts_mod.down_proj.shape[0]), layer=li)
             handles.append(cap.attach(experts_mod))
             captures[li] = cap
@@ -3003,7 +3005,7 @@ class HProbes:
         experts and the experts hosting CETT-selected neurons (#42 vs #41).
         """
         from .cett import _get_transformer_layers
-        from .moe import MoECapture
+        from .moe import MoECapture, moe_experts_module
         from .routing import cett_routing_overlap, routing_stats
 
         import torch as _t
@@ -3019,7 +3021,7 @@ class HProbes:
         captures = {}
         handles = []
         for li in self._layers:
-            experts_mod = blocks[li].mlp.experts
+            experts_mod = moe_experts_module(blocks[li])
             cap = MoECapture(num_experts=int(experts_mod.down_proj.shape[0]), layer=li)
             handles.append(cap.attach(experts_mod))
             captures[li] = cap
