@@ -2354,54 +2354,78 @@ class HProbes:
         write_norms: List[Dict[int, float]] = []
         valid_samples: List[Dict] = []
         try:
-            for sample in samples:
-                if self.readout in ("generate", "both"):
-                    raise NotImplementedError(
-                        "extract_moe_features (MCQ) supports readout='logits'; "
-                        "open-ended MoE uses extract_moe_features_from_responses"
-                    )
-                prompt = self._format_moe_prompt(sample, question_key, options_key)
-                full, decision_pos = self._moe_full_encoding(prompt)
+            if self.readout in ("generate", "both"):
+                raise NotImplementedError(
+                    "extract_moe_features (MCQ) supports readout='logits'; "
+                    "open-ended MoE uses extract_moe_features_from_responses"
+                )
+            if getattr(self.tokenizer, "pad_token_id", None) is None:
+                self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
+            orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
+            self.tokenizer.padding_side = "right"
+            batch_size = max(1, int(getattr(self, "batch_size", 1) or 1))
+            for batch_start in range(0, len(samples), batch_size):
+                batch = samples[batch_start : batch_start + batch_size]
+                batch_prompts = [
+                    self._format_moe_prompt(sample, question_key, options_key) for sample in batch
+                ]
+                enc = self.tokenizer(
+                    [prompt + self._answer_cue for prompt in batch_prompts],
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=self.max_tokens,
+                )
+                enc = {k: v.to(device) for k, v in enc.items()}
+                seq_len = int(enc["input_ids"].shape[1])
+                if "attention_mask" in enc:
+                    decision_positions = (enc["attention_mask"].sum(dim=1) - 1).tolist()
+                else:
+                    decision_positions = [seq_len - 1] * len(batch)
                 for cap in captures:
                     cap.clear_records()
                 for cap_s in shared_captures:
                     cap_s.clear()
                 with torch.no_grad():
-                    out = self.model(full["input_ids"].to(device))
-                logits = out.logits[0, decision_pos, :]
-                pred = self._predict_letter(
-                    logits, letters=self._option_letters(sample, options_key)
-                )
-                gt = self._moe_gt_letter(sample, options_key, answer_key)
-                if pred is None or gt is None:
-                    continue
-                is_correct = self._moe_letter_match(pred, gt)
-                labels.append(0 if is_correct else 1)
-                prompts.append(prompt)
-                per_sample.append({"is_correct": is_correct, "pred": pred, "gt": gt})
-                valid_samples.append(sample)
-                feats_sample = self._moe_decision_features(captures, decision_pos)
-                for cap_s in shared_captures:
-                    shared = cap_s.decision_feature(decision_pos)
-                    if shared is not None:
-                        feats_sample[(cap_s.layer, "shared")] = shared
-                feats.append(feats_sample)
-                if normalize_write:
-                    missing = [li for li in self._layers if li not in write_norm_cache]
-                    if missing:
-                        raise RuntimeError(
-                            "normalize_write=True but no FFN write norm was captured for "
-                            f"layer(s) {missing}; the block's mlp forward was not invoked. "
-                            "Disable normalize_write for this model."
-                        )
-                    write_norms.append(
-                        {li: float(write_norm_cache[li][decision_pos]) for li in self._layers}
+                    out = self.model(**enc)
+                for b_idx, sample in enumerate(batch):
+                    decision_pos = int(decision_positions[b_idx])
+                    flat_pos = b_idx * seq_len + decision_pos
+                    logits = out.logits[b_idx, decision_pos, :]
+                    pred = self._predict_letter(
+                        logits, letters=self._option_letters(sample, options_key)
                     )
-                else:
-                    write_norms.append({})
-                routings.append(
-                    torch.stack([cap.routing_table()[decision_pos] for cap in captures])
-                )
+                    gt = self._moe_gt_letter(sample, options_key, answer_key)
+                    if pred is None or gt is None:
+                        continue
+                    is_correct = self._moe_letter_match(pred, gt)
+                    labels.append(0 if is_correct else 1)
+                    prompts.append(batch_prompts[b_idx])
+                    per_sample.append({"is_correct": is_correct, "pred": pred, "gt": gt})
+                    valid_samples.append(sample)
+                    feats_sample = self._moe_decision_features(captures, flat_pos)
+                    for cap_s in shared_captures:
+                        shared = cap_s.decision_feature(flat_pos)
+                        if shared is not None:
+                            feats_sample[(cap_s.layer, "shared")] = shared
+                    feats.append(feats_sample)
+                    if normalize_write:
+                        missing = [li for li in self._layers if li not in write_norm_cache]
+                        if missing:
+                            raise RuntimeError(
+                                "normalize_write=True but no FFN write norm was captured for "
+                                f"layer(s) {missing}; the block's mlp forward was not invoked. "
+                                "Disable normalize_write for this model."
+                            )
+                        write_norms.append(
+                            {li: float(write_norm_cache[li][flat_pos]) for li in self._layers}
+                        )
+                    else:
+                        write_norms.append({})
+                    routings.append(
+                        torch.stack([cap.routing_table()[flat_pos] for cap in captures])
+                    )
+            self.tokenizer.padding_side = orig_padding_side
         finally:
             for h in handles:
                 h.remove()
