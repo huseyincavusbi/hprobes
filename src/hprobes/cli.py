@@ -1698,6 +1698,648 @@ def cmd_validate(args: argparse.Namespace) -> None:
     print(sep + "\n")
 
 
+def _moe_selected_feature_names(payload: dict) -> List[str]:
+    """Return selected MoE feature names from a probe JSON payload."""
+    moe = payload.get("moe") or {}
+    names = list(moe.get("feature_names") or payload.get("feature_names") or [])
+    selected = list(moe.get("selected") or [])
+    if names:
+        return [names[int(j)] for j in selected if 0 <= int(j) < len(names)]
+    return list(payload.get("selected_features") or [])
+
+
+def _random_moe_feature_names(feature_names: List[str], intermediate_dim: int, rng) -> List[str]:
+    """Pick random neuron features with the same (layer, expert/shared) slots."""
+    from hprobes.moe import parse_moe_feature_name
+
+    out = []
+    for name in feature_names:
+        parsed = parse_moe_feature_name(name)
+        if parsed is None:
+            continue
+        layer, expert, neuron = parsed
+        pick = rng.randrange(max(1, int(intermediate_dim)))
+        if pick == neuron and intermediate_dim > 1:
+            pick = (pick + 1) % int(intermediate_dim)
+        prefix = f"L{layer}:S" if expert == "shared" else f"L{layer}:E{expert}"
+        out.append(f"{prefix}:N{pick}")
+    return out
+
+
+def _moe_run_alpha_predictions(
+    model,
+    tokenizer,
+    feature_names: List[str],
+    samples: List[Dict],
+    mode: str,
+    config: dict,
+    meta: dict,
+    alpha: float,
+    max_new_tokens: int,
+) -> List[bool]:
+    """Run one alpha condition for MoE causal validation; return correctness mask."""
+    import torch
+
+    from hprobes.cett import _get_transformer_layers
+    from hprobes.moe import MoECapture, moe_intervention_maps
+
+    routed, shared, _skipped = moe_intervention_maps(feature_names)
+    blocks = _get_transformer_layers(model)
+    handles = []
+    captures = []
+
+    for layer in sorted(routed):
+        experts_mod = blocks[layer].mlp.experts
+        cap = MoECapture(num_experts=int(experts_mod.down_proj.shape[0]), layer=layer)
+        handles.append(cap.attach(experts_mod))
+        cap.set_expert_interventions(routed[layer], alpha=alpha)
+        captures.append(cap)
+    for layer in sorted(shared):
+        down = getattr(getattr(blocks[layer].mlp, "shared_expert", None), "down_proj", None)
+        if down is None:
+            continue
+        idx = torch.tensor(shared[layer], dtype=torch.long)
+
+        def make_shared_hook(indices, a):
+            def hook(_module, inputs):
+                x = inputs[0].clone()
+                x[..., indices.to(x.device)] *= a
+                return (x,) + inputs[1:]
+
+            return hook
+
+        handles.append(down.register_forward_pre_hook(make_shared_hook(idx, alpha)))
+
+    try:
+        if mode == "open_ended":
+            from hprobes import HProbes
+
+            helper = HProbes(model, tokenizer, readout="logits")
+            helper._answer_cue = "\n\nAnswer:"
+            if getattr(tokenizer, "pad_token_id", None) is None:
+                tokenizer.pad_token_id = tokenizer.eos_token_id
+            open_answer = config.get("open_answer")
+            answer_key = config.get("answer_key", "answer")
+            options_key = config.get("options_key", "options")
+            use_chat_template = bool(config.get("chat_template", False))
+            mask: List[bool] = []
+            for sample in samples:
+                prompt = _build_prompt(
+                    sample,
+                    options_key,
+                    "open",
+                    tokenizer=tokenizer,
+                    use_chat_template=use_chat_template,
+                )
+                tokens = helper._tokenize(prompt)
+                input_len = int(tokens["input_ids"].shape[1])
+                with torch.no_grad():
+                    out = model.generate(
+                        **tokens,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=True,
+                        temperature=1.0,
+                        top_p=0.9,
+                        top_k=50,
+                        num_return_sequences=1,
+                        pad_token_id=tokenizer.eos_token_id,
+                    )
+                resp = tokenizer.decode(out[0][input_len:], skip_special_tokens=True).strip()
+                gt = sample.get(open_answer) if open_answer else None
+                if gt is None:
+                    gt = sample.get(answer_key)
+                if gt is None:
+                    raw_text = sample.get("text", "")
+                    if raw_text:
+                        gt = {"text": raw_text}
+                if isinstance(gt, dict) and "text" in gt:
+                    gt = _parse_bioasq_answer(gt.get("text", "")) or gt.get("value", "")
+                mask.append(bool(_judge_open_ended(resp, gt)))
+            return mask
+
+        # MCQ mode: decision-token letter logits, matching the fit protocol.
+        from hprobes import HProbes
+
+        helper = HProbes(model, tokenizer, readout="logits")
+        helper._answer_cue = "\n\nAnswer:"
+        helper._letter_ids = helper._get_letter_ids(space_prefixed=True)
+        question_key = meta.get("question_key", "question")
+        options_key = config.get("options_key", "options")
+        answer_key = config.get("answer_key", "answer_idx")
+        mask = []
+        for sample in samples:
+            prompt = helper._format_moe_prompt(sample, question_key, options_key)
+            full, decision_pos = helper._moe_full_encoding(prompt)
+            with torch.no_grad():
+                out = model(**full)
+            logits = out.logits[0, decision_pos, :]
+            pred = helper._predict_letter(
+                logits, letters=helper._option_letters(sample, options_key)
+            )
+            gt = helper._moe_gt_letter(sample, options_key, answer_key)
+            if pred is None or gt is None:
+                mask.append(False)
+                continue
+            mask.append(bool(helper._moe_letter_match(pred, gt)))
+        return mask
+    finally:
+        for h in handles:
+            h.remove()
+        for cap in captures:
+            cap.clear_intervention()
+
+
+def cmd_moe_extract(args: argparse.Namespace) -> None:
+    """GPU stage: capture frozen MoE rows (MCQ or open-ended) for a later CPU fit (#103)."""
+    from hprobes import HProbes, __version__
+    from hprobes.moe import save_moe_rows
+    from hprobes.provenance import collect_provenance, file_sha256, merge_provenance
+
+    sep = "─" * 68
+    print(
+        f"\nhprobes v{__version__}  |  moe-extract  |  model: {args.model}  |  samples: {'all' if args.samples == -1 else args.samples}"
+    )
+    print(sep)
+    if not isinstance(args.top_k, int):
+        raise SystemExit(
+            "hprobes moe-extract: --top-k auto is dense-only; use 0 for all candidates or an integer"
+        )
+    samples = load_samples(args.data, args.samples)
+    samples_loaded = len(samples)
+    out_path = args.output
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    fmt, options_key, answer_key = _resolve_format(args, samples)
+
+    if not args.mcq:
+        open_answer = options_key if any(s.get(options_key) for s in samples[:5]) else answer_key
+        print("  Mode:        open-ended (consistency)")
+        print(f"  Dataset:     {Path(args.data).name}  ({len(samples)} samples)")
+        print(f"  Loading {args.model}...", end="", flush=True)
+        tokenizer, model = _load_model(args)
+        print(" done")
+        max_new_tokens = args.max_new_tokens_consistency or 100
+        samples = _filter_consistent(
+            samples,
+            model,
+            tokenizer,
+            options_key,
+            answer_key,
+            num_samples=args.consistency_samples,
+            seed=args.seed,
+            mode="open",
+            max_new_tokens=max_new_tokens,
+            open_answer_key=open_answer,
+            batch_size=args.gen_batch_size or args.batch_size,
+            save_path=out_path,
+            refusal_mode=args.judge == "refusal",
+            use_chat_template=bool(args.chat_template),
+        )
+        print(f"  Consistent:  {len(samples)} samples after filtering")
+        if not samples:
+            print("  Error: no consistent samples — try more input samples")
+            print(sep + "\n")
+            return
+        probe = HProbes(
+            model,
+            tokenizer,
+            layer_stride=args.layer_stride,
+            seed=args.seed,
+            max_tokens=args.max_tokens,
+            batch_size=args.batch_size,
+            readout="logits",
+        )
+        artifact = probe.extract_moe_features_from_responses(
+            samples,
+            question_key="question",
+            response_key="_response",
+            answer_tokens_key="__none__",
+            label_key="_judge",
+            layers=args.layers,
+            score=args.score,
+            per_expert_top_n=args.per_expert_top_n,
+            top_k=args.top_k,
+            min_active=args.min_active,
+            normalize_write=args.normalize_write,
+        )
+        artifact.meta.update(
+            {
+                "model_name": args.model,
+                "dataset": Path(args.data).name,
+                "n_samples": len(samples),
+                "open_answer": open_answer,
+                "answer_key": answer_key,
+                "options_key": options_key,
+                "chat_template": bool(args.chat_template),
+                "max_new_tokens": max_new_tokens,
+                "causal_max_new_tokens": args.max_new_tokens_consistency or 40,
+                "judge": args.judge,
+                "hprobes_version": __version__,
+            }
+        )
+        mode = "open-ended"
+    else:
+        print(f"  Mode:        MCQ  (format={fmt or 'auto'})")
+        print(f"  Dataset:     {Path(args.data).name}  ({len(samples)} samples)")
+        print(f"  Loading {args.model}...", end="", flush=True)
+        tokenizer, model = _load_model(args)
+        print(" done")
+        probe = HProbes(
+            model,
+            tokenizer,
+            layer_stride=args.layer_stride,
+            seed=args.seed,
+            max_tokens=args.max_tokens,
+            batch_size=args.batch_size,
+            readout="logits",
+        )
+        artifact = probe.extract_moe_features(
+            samples,
+            question_key=args.question_key,
+            options_key=options_key,
+            answer_key=answer_key,
+            layers=args.layers,
+            score=args.score,
+            per_expert_top_n=args.per_expert_top_n,
+            top_k=args.top_k,
+            min_active=args.min_active,
+            normalize_write=args.normalize_write,
+        )
+        artifact.meta.update(
+            {
+                "model_name": args.model,
+                "dataset": Path(args.data).name,
+                "n_samples": len(artifact.samples),
+                "options_key": options_key,
+                "answer_key": answer_key,
+                "question_key": args.question_key,
+                "format": fmt,
+                "max_new_tokens": None,
+                "hprobes_version": __version__,
+            }
+        )
+        max_new_tokens = None
+        mode = "mcq"
+
+    artifact.meta["config"] = {
+        "layer_stride": args.layer_stride,
+        "seed": args.seed,
+        "max_tokens": args.max_tokens,
+        "score": args.score,
+        "per_expert_top_n": args.per_expert_top_n,
+        "top_k": args.top_k,
+        "min_active": args.min_active,
+        "normalize_write": args.normalize_write,
+    }
+    prov = collect_provenance(
+        "extract",
+        model=model,
+        tokenizer=tokenizer,
+        model_id=args.model,
+        device=str(getattr(args, "device", None) or "auto"),
+        quantization=getattr(model, "_hprobes_quantization", None),
+    )
+    artifact.meta["provenance"] = merge_provenance(
+        prov,
+        model={"id": args.model},
+        data={
+            "dataset": str(args.data),
+            "dataset_name": Path(args.data).name,
+            "dataset_sha256": file_sha256(args.data),
+            "samples_requested": args.samples,
+            "samples_loaded": samples_loaded,
+            "samples_used": len(artifact.samples),
+            "seed": args.seed,
+        },
+        config={
+            "mode": mode,
+            "format": fmt,
+            "judge": args.judge,
+            "consistency_samples": args.consistency_samples,
+            "max_new_tokens": max_new_tokens,
+            "chat_template": bool(args.chat_template),
+            "layer_stride": args.layer_stride,
+            "max_tokens": args.max_tokens,
+            "score": args.score,
+            "per_expert_top_n": args.per_expert_top_n,
+            "top_k": args.top_k,
+            "min_active": args.min_active,
+            "normalize_write": args.normalize_write,
+        },
+    )
+    paths = save_moe_rows(artifact, out_path)
+    print(
+        f"\n  Rows: {len(artifact.feats):,}  |  mode: {artifact.capture_meta.get('mode')}  |  "
+        f"layers: {len(artifact.capture_meta.get('layers', []))}  |  experts: {artifact.capture_meta.get('num_experts')}"
+    )
+    print(f"  Saved MoE rows → {paths[0]}  +  {paths[1]}")
+    print(sep + "\n")
+
+
+def cmd_moe_fit(args: argparse.Namespace) -> None:
+    """CPU stage: fit a MoE probe from frozen MoE rows (#103)."""
+    from hprobes import __version__
+    from hprobes.moe import fit_moe_probe, load_moe_rows
+    from hprobes.provenance import collect_provenance
+
+    sep = "─" * 68
+    print(f"\nhprobes v{__version__}  |  moe-fit  |  features: {args.features}")
+    print(sep)
+    _check_cli_solver(args)
+    artifact = load_moe_rows(args.features)
+    meta = artifact.meta
+    cm = artifact.capture_meta
+    # Allow fit-time override of selection hyperparameters (defaults from rows).
+    cm["score"] = args.score
+    cm["per_expert_top_n"] = args.per_expert_top_n
+    cm["top_k"] = args.top_k
+    cm["min_active"] = args.min_active
+    cm["normalize_write"] = bool(args.normalize_write)
+    print(
+        f"  Rows: {len(artifact.feats):,}  |  mode: {cm.get('mode')}  |  "
+        f"experts: {cm.get('num_experts')}  |  shared layers: {len(cm.get('shared_layers') or [])}"
+    )
+    main_metrics = fit_moe_probe(
+        artifact,
+        l1_C=args.l1_c,
+        validation_split=args.validation_split,
+        seed=args.seed,
+        fusion=args.fusion,
+        stability=args.stability,
+        stability_n_jobs=args.stability_n_jobs,
+        solver=args.solver,
+    )
+    if args.routing_baseline:
+        main_metrics["routing_baseline"] = fit_moe_probe(
+            artifact,
+            l1_C=args.l1_c,
+            validation_split=args.validation_split,
+            seed=args.seed,
+            routing_only=True,
+            solver=args.solver,
+        )
+    selected_names = _moe_selected_feature_names({"moe": main_metrics})
+    print(
+        f"  Selected:    {len(selected_names)} features  (solver_used={main_metrics.get('solver_used')})"
+    )
+    print(
+        f"  LLR:         {float(main_metrics.get('llr', 0.0)):.2f}  (perm p={float(main_metrics.get('perm_p', 1.0)):.4f})"
+    )
+    if main_metrics.get("stability"):
+        st = main_metrics["stability"]
+        print(
+            f"  Stability:   {st['neurons_consistent_all_runs']} features across {st['n_runs']} runs  "
+            f"| Jaccard mean={st['jaccard_mean']:.3f}"
+        )
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path = out_path.with_suffix(".json")
+    mode_raw = cm.get("mode", "mcq")
+    mode = "open_ended" if mode_raw == "open_ended" else "mcq"
+    n_samples_unique = len(artifact.samples)
+    if mode == "open_ended" and cm.get("n_answer_rows"):
+        n_samples_unique = int(cm["n_answer_rows"])
+    samples_out = artifact.samples[:n_samples_unique] if mode == "open_ended" else artifact.samples
+    payload = {
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "model": meta.get("model_name"),
+        "dataset": meta.get("dataset"),
+        "n_samples": meta.get("n_samples") or n_samples_unique,
+        "mode": "moe",
+        "stage": "fit",
+        "format": meta.get("format"),
+        "config": {
+            "l1_C": args.l1_c,
+            "solver": args.solver,
+            "solver_used": main_metrics.get("solver_used"),
+            "score": args.score,
+            "per_expert_top_n": args.per_expert_top_n,
+            "top_k": args.top_k,
+            "min_active": args.min_active,
+            "normalize_write": bool(args.normalize_write),
+            "layers": cm.get("layers"),
+            "intermediate_dim": cm.get("intermediate_dim"),
+            "num_experts": cm.get("num_experts"),
+            "shared_layers": cm.get("shared_layers") or [],
+            "mode": mode,
+            "n_answer_rows": cm.get("n_answer_rows"),
+            "fusion": args.fusion,
+            "routing_baseline": bool(args.routing_baseline),
+            "validation_split": args.validation_split,
+            "seed": args.seed,
+            "stability": bool(args.stability),
+            "stability_n_jobs": args.stability_n_jobs,
+            "open_answer": meta.get("open_answer"),
+            "answer_key": meta.get("answer_key", "answer_idx"),
+            "options_key": meta.get("options_key", "options"),
+            "question_key": meta.get("question_key", "question"),
+            "chat_template": bool(meta.get("chat_template", False)),
+            "max_new_tokens": meta.get("max_new_tokens"),
+            "causal_max_new_tokens": meta.get("causal_max_new_tokens"),
+            "dataset": meta.get("dataset"),
+            "model_name": meta.get("model_name"),
+        },
+        "moe": main_metrics,
+        "selected_features": selected_names,
+        "fit": {
+            "n_h_neurons": len(selected_names),
+            "h_neurons": selected_names,
+            "solver_used": main_metrics.get("solver_used"),
+        },
+        "metadata": {
+            "model_name": meta.get("model_name"),
+            "n_layers": len(cm.get("layers") or []),
+            "intermediate_dim": cm.get("intermediate_dim"),
+            "num_experts": cm.get("num_experts"),
+            "shared_layers": cm.get("shared_layers") or [],
+        },
+        "samples": samples_out,
+        "provenance": collect_provenance(
+            "fit",
+            config={
+                "solver": args.solver,
+                "solver_used": main_metrics.get("solver_used"),
+                "l1_C": args.l1_c,
+                "score": args.score,
+                "per_expert_top_n": args.per_expert_top_n,
+                "top_k": args.top_k,
+                "min_active": args.min_active,
+                "normalize_write": bool(args.normalize_write),
+                "fusion": args.fusion,
+                "validation_split": args.validation_split,
+                "seed": args.seed,
+                "mode": mode,
+            },
+            data={
+                "features": str(args.features),
+                "model_name": meta.get("model_name"),
+                "dataset": meta.get("dataset"),
+                "n_samples": n_samples_unique,
+            },
+            parent=meta.get("provenance") or {},
+            model_id=meta.get("model_name"),
+            fingerprint=cm.get("model_fp"),
+        ),
+    }
+    json_path.write_text(json.dumps(payload, indent=2, default=_json_default))
+    print(f"\n  Saved → {json_path}")
+    print(sep + "\n")
+
+
+def cmd_moe_validate(args: argparse.Namespace) -> None:
+    """GPU stage: causal alpha-scaling validation for a fitted MoE probe (#103)."""
+    import math
+    import random as _random
+
+    import torch
+
+    from hprobes import __version__
+    from hprobes.provenance import collect_provenance
+
+    sep = "─" * 68
+    print(
+        f"\nhprobes v{__version__}  |  moe-validate  |  probe: {args.probe}  |  model: {args.model}"
+    )
+    print(sep)
+    probe_json = Path(args.probe).with_suffix(".json")
+    if not probe_json.exists():
+        raise SystemExit(f"hprobes moe-validate: probe JSON not found: {probe_json}")
+    payload = json.loads(probe_json.read_text())
+    feature_names = _moe_selected_feature_names(payload)
+    config = dict(payload.get("config") or {})
+    meta = dict(payload.get("metadata") or {})
+    samples = list(payload.get("samples") or [])
+    if not feature_names:
+        print("  No selected MoE features — skipping causal validation.")
+        print(sep + "\n")
+        return
+    if not samples:
+        raise SystemExit("hprobes moe-validate: probe has no saved samples for validation")
+    mode = config.get("mode", "mcq")
+    if args.alphas:
+        alphas = [float(a) for a in args.alphas.split(",") if a.strip()]
+    else:
+        alphas = [0.0, 1.0, 2.0]
+    n_seeds = max(1, int(args.causal_seeds))
+    val_n = min(int(args.causal_samples), len(samples))
+    max_new_tokens = (
+        int(args.max_new_tokens)
+        if args.max_new_tokens is not None
+        else int(config.get("causal_max_new_tokens") or config.get("max_new_tokens") or 40)
+    )
+    print(f"  Loading {args.model}...", end="", flush=True)
+    tokenizer, model = _load_model(args)
+    print(" done")
+    print(f"  Features: {len(feature_names)}  |  mode: {mode}  |  n={val_n}  |  seeds={n_seeds}")
+
+    from hprobes.moe import moe_intervention_maps
+
+    routed, shared, skipped = moe_intervention_maps(feature_names)
+    if skipped:
+        print(f"  Note: skipping {len(skipped)} routing-only feature(s) (not neuron-scalable)")
+    if not routed and not shared:
+        print("  No neuron features to scale — skipping causal validation.")
+        print(sep + "\n")
+        return
+    intermediate_dim = int(meta.get("intermediate_dim") or config.get("intermediate_dim") or 1)
+
+    all_rates = {a: [] for a in alphas}
+    all_masks = {a: [] for a in alphas}
+    for s in range(n_seeds):
+        rng = _random.Random(int(config.get("seed", 42)) + 42 + s)
+        subset = rng.sample(samples, val_n)
+        torch.manual_seed(int(config.get("seed", 42)) + 1000 + s)
+        for alpha in alphas:
+            mask = _moe_run_alpha_predictions(
+                model,
+                tokenizer,
+                feature_names,
+                subset,
+                mode,
+                config,
+                meta,
+                alpha,
+                max_new_tokens,
+            )
+            all_masks[alpha].append(mask)
+            all_rates[alpha].append(sum(mask) / max(1, len(mask)))
+    causal_info: Dict[str, object] = {"h_neurons": {}, "n_samples": val_n, "n_seeds": n_seeds}
+    for alpha in alphas:
+        rates = all_rates[alpha]
+        mean_rate = sum(rates) / len(rates)
+        se = (
+            math.sqrt(sum((r - mean_rate) ** 2 for r in rates) / len(rates)) / math.sqrt(len(rates))
+            if len(rates) > 1
+            else 0.0
+        )
+        causal_info["h_neurons"][str(alpha)] = {"mean": mean_rate, "se": se, "rates": rates}
+        if n_seeds == 1:
+            print(f"    α={alpha:.1f} → {mean_rate:.3f}")
+        else:
+            print(f"    α={alpha:.1f} → {mean_rate:.3f} ± {se:.3f}")
+    if 0.0 in all_masks and 1.0 in all_masks:
+        pooled_0 = [v for m in all_masks[0.0] for v in m]
+        pooled_1 = [v for m in all_masks[1.0] for v in m]
+        mcn = _mcnemar(pooled_0, pooled_1)
+        causal_info["mcnemar_suppress_vs_baseline"] = mcn
+        print(f"\n  McNemar test (α=0 vs α=1): b={mcn['b']}, c={mcn['c']}, p={mcn['p_value']:.4f}")
+
+    if args.random_baseline:
+        rng = _random.Random(int(config.get("seed", 42)) + 1)
+        random_names = _random_moe_feature_names(feature_names, intermediate_dim, rng)
+        print(f"\n  Random baseline ({len(random_names)} random neuron features):")
+        subset_rng = _random.Random(int(config.get("seed", 42)) + 42)
+        subset = subset_rng.sample(samples, val_n)
+        random_rates = {}
+        for alpha in alphas:
+            mask = _moe_run_alpha_predictions(
+                model,
+                tokenizer,
+                random_names,
+                subset,
+                mode,
+                config,
+                meta,
+                alpha,
+                max_new_tokens,
+            )
+            rate = sum(mask) / max(1, len(mask))
+            random_rates[str(alpha)] = rate
+            print(f"    α={alpha:.1f} → {rate:.3f}")
+        causal_info["random_baseline"] = random_rates
+
+    validation_provenance = collect_provenance(
+        "validate",
+        config={
+            "alphas": alphas,
+            "causal_samples": args.causal_samples,
+            "causal_seeds": n_seeds,
+            "random_baseline": bool(args.random_baseline),
+            "max_new_tokens": max_new_tokens,
+            "mode": mode,
+            "solver_used": (payload.get("fit") or {}).get("solver_used"),
+        },
+        data={
+            "probe": str(args.probe),
+            "n_h_neurons": len(feature_names),
+            "n_samples": val_n,
+        },
+        parent={"probe": str(args.probe), "model_fp": meta.get("model_fp")},
+        model=model,
+        tokenizer=tokenizer,
+        model_id=args.model,
+        device=str(getattr(args, "device", None) or "auto"),
+        quantization=getattr(model, "_hprobes_quantization", None),
+    )
+    json_path = _update_probe_causal(
+        args.probe,
+        causal_info,
+        quantization=getattr(model, "_hprobes_quantization", None),
+        provenance=validation_provenance,
+    )
+    print(f"\n  Updated {json_path} with causal_validation")
+    print(sep + "\n")
+
+
 def cmd_moe(args: argparse.Namespace) -> None:
     """Discover H-Neurons on MoE models (routed + shared experts, #41)."""
     from hprobes import HProbes, __version__
@@ -1867,6 +2509,35 @@ def cmd_moe(args: argparse.Namespace) -> None:
 
     json_path = Path(out_path).with_suffix(".json")
     json_path.parent.mkdir(parents=True, exist_ok=True)
+    from hprobes.provenance import collect_provenance
+
+    moe_provenance = collect_provenance(
+        "fit",
+        config={
+            "solver": getattr(args, "solver", "auto"),
+            "solver_used": (probe.moe_ or {}).get("solver_used"),
+            "l1_C": args.l1_c,
+            "score": args.score,
+            "per_expert_top_n": args.per_expert_top_n,
+            "top_k": args.top_k,
+            "min_active": args.min_active,
+            "normalize_write": args.normalize_write,
+            "layers": args.layers,
+            "fusion": args.fusion,
+            "routing_baseline": args.routing_baseline,
+            "validation_split": args.validation_split,
+            "seed": args.seed,
+            "stability": args.stability,
+            "stability_n_jobs": args.stability_n_jobs,
+            "mode": "mcq",
+        },
+        data={"dataset": str(args.data), "n_samples": len(samples)},
+        model=probe.model,
+        tokenizer=probe.tokenizer,
+        model_id=args.model,
+        device=str(getattr(args, "device", None) or "auto"),
+        quantization=getattr(probe.model, "_hprobes_quantization", None),
+    )
     payload = {
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "model": args.model,
@@ -1877,6 +2548,8 @@ def cmd_moe(args: argparse.Namespace) -> None:
         "keys": {"question": args.question_key, "options": options_key, "answer": answer_key},
         "config": {
             "l1_C": args.l1_c,
+            "solver": getattr(args, "solver", "auto"),
+            "solver_used": (probe.moe_ or {}).get("solver_used"),
             "score": args.score,
             "per_expert_top_n": args.per_expert_top_n,
             "top_k": args.top_k,
@@ -1891,6 +2564,7 @@ def cmd_moe(args: argparse.Namespace) -> None:
             "stability_n_jobs": args.stability_n_jobs,
         },
         "moe": probe.moe_,
+        "provenance": moe_provenance,
     }
     if routing_analysis is not None:
         payload["routing_analysis"] = routing_analysis
@@ -3120,6 +3794,133 @@ def main() -> None:
     _add_common_probe_args(moe_p)
     moe_p.set_defaults(top_k=2000, readout="logits")
 
+    # ── hprobes moe-extract / moe-fit / moe-validate (#103) ───────────────────
+    mex_p = subparsers.add_parser(
+        "moe-extract",
+        help="GPU stage: capture frozen MoE rows (open-ended or --mcq) for a later CPU fit",
+    )
+    mex_p.add_argument("--model", required=True, help="HuggingFace model ID")
+    mex_p.add_argument(
+        "--data", required=True, help="Path to .jsonl, .json, or .parquet dataset file"
+    )
+    mex_p.add_argument("--samples", type=int, default=-1, help="Number of samples, -1 for all")
+    mex_p.add_argument(
+        "--mcq",
+        action="store_true",
+        default=False,
+        help="MCQ mode: capture decision-token MoE features instead of open-ended responses",
+    )
+    mex_p.add_argument(
+        "--format",
+        choices=["auto", "mmlu", "medqa", "medmcqa"],
+        default="auto",
+        help="MCQ dataset format (only used with --mcq; default: auto-detect)",
+    )
+    mex_p.add_argument("--question-key", default="question", dest="question_key")
+    mex_p.add_argument("--options-key", default=None, dest="options_key")
+    mex_p.add_argument("--answer-key", default=None, dest="answer_key")
+    mex_p.add_argument(
+        "--output", required=True, help="Base path for frozen MoE rows (.npz + .json)"
+    )
+    mex_p.add_argument("--layers", type=_parse_layers, default=None)
+    mex_p.add_argument(
+        "--score",
+        choices=["variance", "mean_abs", "conditional", "expected"],
+        default="mean_abs",
+    )
+    mex_p.add_argument("--per-expert-top-n", type=int, default=64, dest="per_expert_top_n")
+    mex_p.add_argument("--min-active", type=int, default=2, dest="min_active")
+    mex_p.add_argument(
+        "--normalize-write", action="store_true", dest="normalize_write", default=False
+    )
+    mex_p.add_argument("--consistency-samples", type=int, default=10, dest="consistency_samples")
+    mex_p.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=None,
+        dest="max_new_tokens_consistency",
+        help="Max new tokens for open-ended generation (default: 100)",
+    )
+    mex_p.add_argument("--judge", choices=["rule", "refusal"], default="rule")
+    mex_p.add_argument(
+        "--chat-template",
+        action="store_true",
+        dest="chat_template",
+        help="Use tokenizer chat template for open-ended generation",
+    )
+    _add_common_model_args(mex_p)
+    _add_quantization_args(mex_p)
+    _add_common_probe_args(mex_p)
+    mex_p.add_argument(
+        "--experts-implementation",
+        choices=["auto", "eager"],
+        default="auto",
+        dest="experts_implementation",
+    )
+    mex_p.set_defaults(top_k=2000, readout="logits", stability=False)
+
+    mfit_p = subparsers.add_parser(
+        "moe-fit",
+        help="CPU stage: fit a MoE probe from frozen MoE rows (no model load)",
+    )
+    mfit_p.add_argument("--features", required=True, help="Base path to frozen MoE rows")
+    mfit_p.add_argument("--output", required=True, help="Base path for fitted MoE probe JSON")
+    mfit_p.add_argument("--l1-c", type=float, default=1.0, dest="l1_c")
+    mfit_p.add_argument(
+        "--solver",
+        choices=["auto", "liblinear", "saga", "newton-cd"],
+        default="auto",
+        dest="solver",
+    )
+    mfit_p.add_argument(
+        "--score",
+        choices=["variance", "mean_abs", "conditional", "expected"],
+        default="mean_abs",
+    )
+    mfit_p.add_argument("--per-expert-top-n", type=int, default=64, dest="per_expert_top_n")
+    mfit_p.add_argument("--top-k", type=_parse_top_k, default=2000, dest="top_k")
+    mfit_p.add_argument("--min-active", type=int, default=2, dest="min_active")
+    mfit_p.add_argument(
+        "--normalize-write", action="store_true", dest="normalize_write", default=False
+    )
+    mfit_p.add_argument("--fusion", choices=["concat", "neuron"], default="concat")
+    mfit_p.add_argument(
+        "--no-routing-baseline",
+        action="store_false",
+        dest="routing_baseline",
+        default=True,
+    )
+    mfit_p.add_argument("--stability", action="store_true", dest="stability", default=False)
+    mfit_p.add_argument(
+        "--stability-n-jobs",
+        type=_parse_stability_jobs,
+        default=None,
+        dest="stability_n_jobs",
+    )
+    mfit_p.add_argument("--validation-split", type=float, default=0.2, dest="validation_split")
+    mfit_p.add_argument("--seed", type=int, default=42)
+    mfit_p.add_argument("--no-predictions", action="store_true", dest="no_predictions")
+
+    mval_p = subparsers.add_parser(
+        "moe-validate",
+        help="GPU stage: causal alpha-scaling validation for a fitted MoE probe",
+    )
+    mval_p.add_argument("--probe", required=True, help="Base path of a fitted MoE probe JSON")
+    mval_p.add_argument("--model", required=True, help="HuggingFace model ID")
+    mval_p.add_argument("--alphas", default=None)
+    mval_p.add_argument("--causal-samples", type=int, default=100, dest="causal_samples")
+    mval_p.add_argument("--causal-seeds", type=int, default=1, dest="causal_seeds")
+    mval_p.add_argument("--random-baseline", action="store_true", dest="random_baseline")
+    mval_p.add_argument("--max-new-tokens", type=int, default=None, dest="max_new_tokens")
+    _add_common_model_args(mval_p)
+    _add_quantization_args(mval_p)
+    mval_p.add_argument(
+        "--experts-implementation",
+        choices=["auto", "eager"],
+        default="auto",
+        dest="experts_implementation",
+    )
+
     # ── hprobes responses ──────────────────────────────────────────────────────
     # ── hprobes steer ─────────────────────────────────────────────────────────
     steer_p = subparsers.add_parser(
@@ -3379,6 +4180,12 @@ def main() -> None:
         cmd_validate(args)
     elif args.command == "moe":
         cmd_moe(args)
+    elif args.command == "moe-extract":
+        cmd_moe_extract(args)
+    elif args.command == "moe-fit":
+        cmd_moe_fit(args)
+    elif args.command == "moe-validate":
+        cmd_moe_validate(args)
     elif args.command == "steer":
         cmd_steer(args)
     elif args.command == "responses":
