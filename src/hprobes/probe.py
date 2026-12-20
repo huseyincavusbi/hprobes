@@ -3905,6 +3905,21 @@ class HProbes:
                     self._col_norms,
                     [int(p) for p in last_positions],
                 )
+            except torch.OutOfMemoryError:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if len(buf) > 1:
+                    mid = len(buf) // 2
+                    logging.warning(
+                        "CUDA OOM during CETT extraction with batch=%d; splitting to %d + %d",
+                        len(buf),
+                        mid,
+                        len(buf) - mid,
+                    )
+                    _flush(buf[:mid])
+                    _flush(buf[mid:])
+                    return
+                raise
             except (ValueError, KeyError, RuntimeError, IndexError, TypeError) as e:
                 logging.warning(f"Error: {e}")
                 skipped += len(buf)
@@ -4757,6 +4772,21 @@ class HProbes:
                     self._col_norms,
                     [int(p) for p in last_positions],
                 )
+            except torch.OutOfMemoryError:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if len(buf) > 1:
+                    mid = len(buf) // 2
+                    logging.warning(
+                        "CUDA OOM during CETT extraction with batch=%d; splitting to %d + %d",
+                        len(buf),
+                        mid,
+                        len(buf) - mid,
+                    )
+                    _flush_batch(buf[:mid])
+                    _flush_batch(buf[mid:])
+                    return
+                raise
             except (ValueError, KeyError, RuntimeError, IndexError, TypeError) as e:
                 logging.warning(f"Error: {e}")
                 skipped += len(buf)
@@ -4834,6 +4864,8 @@ class HProbes:
                 logits_letter = pred
                 try:
                     cett_vec, _ = forward_cett(self.model, tokens, self._layers, self._col_norms)
+                except torch.OutOfMemoryError:
+                    raise
                 except (ValueError, KeyError, RuntimeError, IndexError, TypeError) as e:
                     logging.warning(f"Error: {e}")
                     skipped += 1
@@ -4843,6 +4875,8 @@ class HProbes:
                     cett_vec, logits = forward_cett(
                         self.model, tokens, self._layers, self._col_norms
                     )
+                except torch.OutOfMemoryError:
+                    raise
                 except (ValueError, KeyError, RuntimeError, IndexError, TypeError) as e:
                     logging.warning(f"Error: {e}")
                     skipped += 1

@@ -399,3 +399,43 @@ def test_gemma4_style_moe_extraction_with_fake_model(tmp_path):
         for key in a:
             assert a[key][1].shape == b[key][1].shape
             assert torch.equal(a[key][1], b[key][1])
+
+
+def test_dense_extract_oom_splits_batch_and_retries(monkeypatch):
+    from test_probe import _Model
+
+    import hprobes.probe as probe_mod
+
+    model = _Model()
+    tok = _Tokenizer()
+    samples = [{"question": f"Q{i}?", "options": ["aa", "bb"], "answer": i % 2} for i in range(4)]
+    real = probe_mod.forward_cett_batch
+
+    def flaky_forward(model, enc, layers, col_norms, positions):
+        if len(positions) > 1:
+            raise torch.OutOfMemoryError("synthetic OOM")
+        return real(model, enc, layers, col_norms, positions)
+
+    monkeypatch.setattr(probe_mod, "forward_cett_batch", flaky_forward)
+    probe = HProbes(model, tok, batch_size=4, readout="logits")
+    artifact = probe.extract_features(samples, options_key="options", answer_key="answer")
+    assert len(artifact.samples) == 4
+    assert artifact.rows.shape[0] == 4
+
+
+def test_dense_extract_oom_at_batch_one_raises(monkeypatch):
+    from test_probe import _Model
+
+    import hprobes.probe as probe_mod
+
+    model = _Model()
+    tok = _Tokenizer()
+    samples = [{"question": "Q0?", "options": ["aa", "bb"], "answer": 0}]
+
+    def always_oom(*args, **kwargs):
+        raise torch.OutOfMemoryError("synthetic OOM")
+
+    monkeypatch.setattr(probe_mod, "forward_cett_batch", always_oom)
+    probe = HProbes(model, tok, batch_size=2, readout="logits")
+    with pytest.raises(torch.OutOfMemoryError):
+        probe.extract_features(samples, options_key="options", answer_key="answer")

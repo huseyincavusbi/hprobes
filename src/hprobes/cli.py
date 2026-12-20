@@ -1306,6 +1306,11 @@ def cmd_extract(args: argparse.Namespace) -> None:
             label_key="_judge",
         )
 
+    if len(artifact.samples) != len(samples):
+        raise SystemExit(
+            f"hprobes extract: incomplete extraction: {len(artifact.samples)}/{len(samples)} "
+            "samples extracted; refusing to save partial rows (re-run with smaller --batch-size)"
+        )
     artifact.meta["model_name"] = args.model
     artifact.meta["dataset"] = Path(args.data).name
     artifact.meta["n_samples"] = len(samples)
@@ -1985,6 +1990,12 @@ def cmd_moe_extract(args: argparse.Namespace) -> None:
         max_new_tokens = None
         mode = "mcq"
 
+    expected_samples = len(samples) if args.mcq else 2 * len(samples)
+    if len(artifact.samples) != expected_samples:
+        raise SystemExit(
+            f"hprobes moe-extract: incomplete extraction: {len(artifact.samples)}/{expected_samples} "
+            "sample rows extracted; refusing to save partial rows (re-run with smaller --batch-size)"
+        )
     artifact.meta["config"] = {
         "layer_stride": args.layer_stride,
         "seed": args.seed,
