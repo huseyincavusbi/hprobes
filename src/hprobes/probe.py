@@ -2362,7 +2362,7 @@ class HProbes:
             if getattr(self.tokenizer, "pad_token_id", None) is None:
                 self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
             orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
-            self.tokenizer.padding_side = "right"
+            self.tokenizer.padding_side = "left"
             batch_size = max(1, int(getattr(self, "batch_size", 1) or 1))
             for batch_start in range(0, len(samples), batch_size):
                 batch = samples[batch_start : batch_start + batch_size]
@@ -2378,10 +2378,7 @@ class HProbes:
                 )
                 enc = {k: v.to(device) for k, v in enc.items()}
                 seq_len = int(enc["input_ids"].shape[1])
-                if "attention_mask" in enc:
-                    decision_positions = (enc["attention_mask"].sum(dim=1) - 1).tolist()
-                else:
-                    decision_positions = [seq_len - 1] * len(batch)
+                decision_positions = [seq_len - 1] * len(batch)
                 flat_positions = [
                     b_idx * seq_len + int(pos) for b_idx, pos in enumerate(decision_positions)
                 ]
@@ -2392,11 +2389,18 @@ class HProbes:
                     cap_s.clear()
                     cap_s.set_keep_tokens(flat_positions)
                 with torch.no_grad():
-                    out = self.model(**enc)
+                    try:
+                        out = self.model(**enc, logits_to_keep=1)
+                    except TypeError:
+                        out = self.model(**enc)
+                logits_seq = out.logits
                 for b_idx, sample in enumerate(batch):
                     decision_pos = int(decision_positions[b_idx])
                     flat_pos = b_idx * seq_len + decision_pos
-                    logits = out.logits[b_idx, decision_pos, :]
+                    if logits_seq.shape[1] == 1:
+                        logits = logits_seq[b_idx, 0, :]
+                    else:
+                        logits = logits_seq[b_idx, decision_pos, :]
                     pred = self._predict_letter(
                         logits, letters=self._option_letters(sample, options_key)
                     )
