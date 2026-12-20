@@ -2364,7 +2364,17 @@ class HProbes:
             orig_padding_side = getattr(self.tokenizer, "padding_side", "right")
             self.tokenizer.padding_side = "left"
             batch_size = max(1, int(getattr(self, "batch_size", 1) or 1))
-            for batch_start in range(0, len(samples), batch_size):
+            n_batches = (len(samples) + batch_size - 1) // batch_size
+            pbar = tqdm(
+                range(0, len(samples), batch_size),
+                total=n_batches,
+                desc="MoE extraction (MCQ)",
+                unit="batch",
+            )
+            for batch_start in pbar:
+                pbar.set_postfix(
+                    samples=f"{min(batch_start + batch_size, len(samples))}/{len(samples)}"
+                )
                 batch = samples[batch_start : batch_start + batch_size]
                 batch_prompts = [
                     self._format_moe_prompt(sample, question_key, options_key) for sample in batch
