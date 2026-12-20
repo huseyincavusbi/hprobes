@@ -1741,7 +1741,12 @@ def _moe_run_alpha_predictions(
     import torch
 
     from hprobes.cett import _get_transformer_layers
-    from hprobes.moe import MoECapture, moe_intervention_maps
+    from hprobes.moe import (
+        MoECapture,
+        moe_experts_module,
+        moe_intervention_maps,
+        moe_shared_down_proj,
+    )
 
     routed, shared, _skipped = moe_intervention_maps(feature_names)
     blocks = _get_transformer_layers(model)
@@ -1749,13 +1754,13 @@ def _moe_run_alpha_predictions(
     captures = []
 
     for layer in sorted(routed):
-        experts_mod = blocks[layer].mlp.experts
+        experts_mod = moe_experts_module(blocks[layer])
         cap = MoECapture(num_experts=int(experts_mod.down_proj.shape[0]), layer=layer)
         handles.append(cap.attach(experts_mod))
         cap.set_expert_interventions(routed[layer], alpha=alpha)
         captures.append(cap)
     for layer in sorted(shared):
-        down = getattr(getattr(blocks[layer].mlp, "shared_expert", None), "down_proj", None)
+        down = moe_shared_down_proj(blocks[layer])
         if down is None:
             continue
         idx = torch.tensor(shared[layer], dtype=torch.long)

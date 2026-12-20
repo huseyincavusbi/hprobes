@@ -469,6 +469,42 @@ class MoECapture:
         return self.sketch.summary()
 
 
+def moe_experts_module(block: torch.nn.Module) -> torch.nn.Module:
+    """Return the routed-experts module for a decoder block.
+
+    Supports the two layouts seen in transformers:
+    - ``block.mlp.experts`` (OLMoE / Qwen2Moe / Qwen3.5MoE style)
+    - ``block.experts`` alongside a dense ``block.mlp`` (Gemma 4 MoE style)
+    """
+    for candidate in (
+        getattr(block, "experts", None),
+        getattr(getattr(block, "mlp", None), "experts", None),
+    ):
+        if candidate is not None and hasattr(candidate, "down_proj"):
+            return candidate
+    raise ValueError(
+        "no routed-experts module found on block (expected block.experts or block.mlp.experts)"
+    )
+
+
+def moe_shared_down_proj(block: torch.nn.Module):
+    """Return the always-on/shared FFN down_proj for a block, if present.
+
+    Qwen2Moe/Qwen3.5-style blocks expose ``mlp.shared_expert.down_proj``;
+    Gemma 4 MoE blocks keep a dense ``block.mlp`` branch alongside
+    ``block.experts``, which is treated as the shared/always-on FFN here.
+    """
+    mlp = getattr(block, "mlp", None)
+    if mlp is None:
+        return None
+    shared = getattr(getattr(mlp, "shared_expert", None), "down_proj", None)
+    if shared is not None:
+        return shared
+    if getattr(mlp, "experts", None) is None:
+        return getattr(mlp, "down_proj", None)
+    return None
+
+
 class SharedExpertCapture:
     """Read-only capture of an always-on (shared) expert's activation.
 
@@ -477,11 +513,15 @@ class SharedExpertCapture:
     replay: the module's own forward runs untouched and we only observe it.
     Hooks ``mlp.shared_expert.down_proj`` (input = pre-down_proj activation)
     and, when present, ``mlp.shared_expert_gate`` (output -> sigmoid gate).
+    Gemma 4 MoE blocks expose their always-on dense branch directly as
+    ``block.mlp.down_proj`` (no ``shared_expert`` wrapper).
     """
 
     def __init__(self, mlp: torch.nn.Module, layer: int):
         self.layer = layer
         self._down = getattr(getattr(mlp, "shared_expert", None), "down_proj", None)
+        if self._down is None and getattr(mlp, "experts", None) is None:
+            self._down = getattr(mlp, "down_proj", None)
         self._gate_mod = getattr(mlp, "shared_expert_gate", None)
         self.acts: Optional[torch.Tensor] = None
         self.gates: Optional[torch.Tensor] = None
@@ -537,7 +577,7 @@ def moe_col_norms(model: torch.nn.Module, layers: List[int]) -> Dict[Tuple[int, 
     blocks = _get_transformer_layers(model)
     out: Dict[Tuple[int, int], torch.Tensor] = {}
     for layer_idx in layers:
-        experts = blocks[layer_idx].mlp.experts
+        experts = moe_experts_module(blocks[layer_idx])
         W = experts.down_proj.detach().float()
         if W.device.type == "meta":
             raise ValueError("meta-device experts not supported for col norms")
