@@ -1859,6 +1859,50 @@ def _moe_run_alpha_predictions(
             cap.clear_intervention()
 
 
+def _experts_implementation_label(model) -> str:
+    """Best-effort label for the model's active experts implementation(s)."""
+    getter = getattr(model, "get_experts_implementation", None)
+    if callable(getter):
+        try:
+            impls = getter()
+        except Exception:
+            impls = None
+        if isinstance(impls, dict):
+            values = sorted({str(v) for v in impls.values() if v})
+            if values:
+                return ",".join(values)
+    config = getattr(model, "config", None)
+    for attr in (
+        "_experts_implementation",
+        "_experts_implementation_internal",
+        "experts_implementation",
+    ):
+        value = getattr(config, attr, None)
+        if value:
+            return str(value)
+    return "unknown"
+
+
+def _switch_to_eager_experts(model) -> None:
+    """Switch a loaded MoE model to eager experts (required for MoECapture)."""
+    setter = getattr(model, "set_experts_implementation", None)
+    if callable(setter):
+        setter("eager")
+        return
+    config = getattr(model, "config", None)
+    if config is None:
+        raise RuntimeError("model has no config; cannot switch experts implementation to eager")
+    configs = [config]
+    for key in getattr(config, "sub_configs", {}) or {}:
+        subconfig = getattr(config, key, None)
+        if subconfig is not None:
+            configs.append(subconfig)
+    for cfg in configs:
+        for field in ("_experts_implementation", "_experts_implementation_internal"):
+            if hasattr(cfg, field):
+                setattr(cfg, field, "eager")
+
+
 def cmd_moe_extract(args: argparse.Namespace) -> None:
     """GPU stage: capture frozen MoE rows (MCQ or open-ended) for a later CPU fit (#103)."""
     from hprobes import HProbes, __version__
@@ -1880,13 +1924,26 @@ def cmd_moe_extract(args: argparse.Namespace) -> None:
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     fmt, options_key, answer_key = _resolve_format(args, samples)
 
+    generation_experts_impl = None
+    capture_experts_impl = None
+
     if not args.mcq:
+        fast_generation = bool(getattr(args, "fast_generation", False))
+        if fast_generation and getattr(args, "experts_implementation", "auto") == "eager":
+            raise SystemExit(
+                "hprobes moe-extract: --fast-generation uses the fast experts path for "
+                "generation and switches to eager for capture; do not also pass "
+                "--experts-implementation eager"
+            )
         open_answer = options_key if any(s.get(options_key) for s in samples[:5]) else answer_key
         print("  Mode:        open-ended (consistency)")
         print(f"  Dataset:     {Path(args.data).name}  ({len(samples)} samples)")
+        if fast_generation:
+            print("  Generation:  fast experts (transformers auto) → eager capture")
         print(f"  Loading {args.model}...", end="", flush=True)
         tokenizer, model = _load_model(args)
         print(" done")
+        generation_experts_impl = _experts_implementation_label(model)
         max_new_tokens = args.max_new_tokens_consistency or 100
         samples = _filter_consistent(
             samples,
@@ -1909,6 +1966,15 @@ def cmd_moe_extract(args: argparse.Namespace) -> None:
             print("  Error: no consistent samples — try more input samples")
             print(sep + "\n")
             return
+        if fast_generation:
+            _switch_to_eager_experts(model)
+            capture_experts_impl = _experts_implementation_label(model)
+            print(
+                f"  Experts impl: generation={generation_experts_impl}  "
+                f"capture={capture_experts_impl}"
+            )
+        else:
+            capture_experts_impl = generation_experts_impl
         probe = HProbes(
             model,
             tokenizer,
@@ -1943,6 +2009,8 @@ def cmd_moe_extract(args: argparse.Namespace) -> None:
                 "max_new_tokens": max_new_tokens,
                 "causal_max_new_tokens": args.max_new_tokens_consistency or 40,
                 "judge": args.judge,
+                "generation_experts_implementation": generation_experts_impl,
+                "capture_experts_implementation": capture_experts_impl,
                 "hprobes_version": __version__,
             }
         )
@@ -1953,6 +2021,8 @@ def cmd_moe_extract(args: argparse.Namespace) -> None:
         print(f"  Loading {args.model}...", end="", flush=True)
         tokenizer, model = _load_model(args)
         print(" done")
+        generation_experts_impl = _experts_implementation_label(model)
+        capture_experts_impl = generation_experts_impl
         probe = HProbes(
             model,
             tokenizer,
@@ -1984,6 +2054,8 @@ def cmd_moe_extract(args: argparse.Namespace) -> None:
                 "question_key": args.question_key,
                 "format": fmt,
                 "max_new_tokens": None,
+                "generation_experts_implementation": generation_experts_impl,
+                "capture_experts_implementation": capture_experts_impl,
                 "hprobes_version": __version__,
             }
         )
@@ -2040,6 +2112,8 @@ def cmd_moe_extract(args: argparse.Namespace) -> None:
             "top_k": args.top_k,
             "min_active": args.min_active,
             "normalize_write": args.normalize_write,
+            "generation_experts_implementation": generation_experts_impl,
+            "capture_experts_implementation": capture_experts_impl,
         },
     )
     paths = save_moe_rows(artifact, out_path)
@@ -3872,6 +3946,15 @@ def main() -> None:
         choices=["auto", "eager"],
         default="auto",
         dest="experts_implementation",
+    )
+    mex_p.add_argument(
+        "--fast-generation",
+        action="store_true",
+        dest="fast_generation",
+        default=False,
+        help="Open-ended only: generate with the fast experts path (transformers auto, e.g. "
+        "grouped_mm), then switch to eager experts before CETT capture so captured rows stay "
+        "eager/bit-identical.",
     )
     mex_p.set_defaults(top_k=2000, readout="logits", stability=False)
 
