@@ -439,3 +439,103 @@ def test_dense_extract_oom_at_batch_one_raises(monkeypatch):
     probe = HProbes(model, tok, batch_size=2, readout="logits")
     with pytest.raises(torch.OutOfMemoryError):
         probe.extract_features(samples, options_key="options", answer_key="answer")
+
+
+def test_moe_fast_generation_switches_to_eager_before_capture(monkeypatch, tmp_path):
+    import json
+    import sys
+
+    from hprobes import cli
+
+    class _SwitchableMoE(_fake_moe._FakeMoEModel):
+        def __init__(self):
+            super().__init__()
+            self.impl = "grouped_mm"
+            self.switch_calls = []
+
+        def get_experts_implementation(self):
+            return {"": self.impl, "text_config": self.impl}
+
+        def set_experts_implementation(self, impl):
+            self.switch_calls.append(impl)
+            self.impl = impl
+
+    data = tmp_path / "bioasq.jsonl"
+    rows = [{"question": f"Q{i}?", "answer": "alpha"} for i in range(2)]
+    data.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    model = _SwitchableMoE()
+    tok = _ChatTokenizer()
+    monkeypatch.setattr(cli, "_load_model", lambda args: (tok, model))
+    seen = {}
+
+    def fake_filter(samples, m, tokenizer, *args, **kwargs):
+        seen["impl_during_generation"] = m.impl
+        return _open_samples(2)
+
+    monkeypatch.setattr(cli, "_filter_consistent", fake_filter)
+    out = tmp_path / "features" / "fast_open"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hprobes",
+            "moe-extract",
+            "--model",
+            "m",
+            "--data",
+            str(data),
+            "--output",
+            str(out),
+            "--fast-generation",
+            "--chat-template",
+            "--layers",
+            "0",
+            "--per-expert-top-n",
+            "2",
+            "--top-k",
+            "8",
+            "--min-active",
+            "1",
+            "--batch-size",
+            "2",
+        ],
+    )
+    cli.main()
+    assert seen["impl_during_generation"] == "grouped_mm"
+    assert model.switch_calls == ["eager"]
+    assert model.impl == "eager"
+    meta = json.loads((tmp_path / "features" / "fast_open.json").read_text())["meta"]
+    assert meta["generation_experts_implementation"] == "grouped_mm"
+    assert meta["capture_experts_implementation"] == "eager"
+    prov_cfg = meta["provenance"]["config"]
+    assert prov_cfg["generation_experts_implementation"] == "grouped_mm"
+    assert prov_cfg["capture_experts_implementation"] == "eager"
+
+
+def test_moe_fast_generation_rejects_eager_flag(monkeypatch, tmp_path):
+    import json
+    import sys
+
+    from hprobes import cli
+
+    data = tmp_path / "bioasq.jsonl"
+    data.write_text(json.dumps({"question": "Q?", "answer": "alpha"}) + "\n")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hprobes",
+            "moe-extract",
+            "--model",
+            "m",
+            "--data",
+            str(data),
+            "--output",
+            str(tmp_path / "out"),
+            "--fast-generation",
+            "--experts-implementation",
+            "eager",
+        ],
+    )
+    with pytest.raises(SystemExit, match="--fast-generation"):
+        cli.main()
