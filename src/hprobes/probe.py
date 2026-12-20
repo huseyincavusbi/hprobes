@@ -2322,7 +2322,7 @@ class HProbes:
         for li in self._layers:
             experts_mod = moe_experts_module(blocks[li])
             num_experts = int(experts_mod.down_proj.shape[0])
-            cap = MoECapture(num_experts=num_experts, layer=li)
+            cap = MoECapture(num_experts=num_experts, layer=li, track_sketch=False)
             handles.append(cap.attach(experts_mod))
             captures.append(cap)
 
@@ -2382,10 +2382,15 @@ class HProbes:
                     decision_positions = (enc["attention_mask"].sum(dim=1) - 1).tolist()
                 else:
                     decision_positions = [seq_len - 1] * len(batch)
+                flat_positions = [
+                    b_idx * seq_len + int(pos) for b_idx, pos in enumerate(decision_positions)
+                ]
                 for cap in captures:
                     cap.clear_records()
+                    cap.set_keep_tokens(flat_positions)
                 for cap_s in shared_captures:
                     cap_s.clear()
+                    cap_s.set_keep_tokens(flat_positions)
                 with torch.no_grad():
                     out = self.model(**enc)
                 for b_idx, sample in enumerate(batch):
@@ -2511,7 +2516,7 @@ class HProbes:
         for li in self._layers:
             experts_mod = moe_experts_module(blocks[li])
             num_experts = int(experts_mod.down_proj.shape[0])
-            cap = MoECapture(num_experts=num_experts, layer=li)
+            cap = MoECapture(num_experts=num_experts, layer=li, track_sketch=False)
             handles.append(cap.attach(experts_mod))
             captures.append(cap)
         shared_captures: List[SharedExpertCapture] = []
