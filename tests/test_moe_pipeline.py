@@ -348,7 +348,7 @@ def test_gemma4_style_block_layout_supported():
     assert cap.acts is not None and cap.acts.shape == (3, 6)
 
 
-def test_gemma4_style_moe_extraction_with_fake_model():
+def test_gemma4_style_moe_extraction_with_fake_model(tmp_path):
     """Fake Gemma-4-like decoder block (block.experts + block.mlp) extracts rows."""
 
     class _Gemma4FakeLayer(torch.nn.Module):
@@ -391,3 +391,11 @@ def test_gemma4_style_moe_extraction_with_fake_model():
     assert artifact.capture_meta["shared_layers"] == [0]
     # shared dense MLP branch captured as (layer, "shared")
     assert any((0, "shared") in f for f in artifact.feats)
+    # mixed feature dimensions (routed 6 vs shared dense 8) survive save/load
+    base = str(tmp_path / "gemma4_rows")
+    save_moe_rows(artifact, base)
+    loaded = load_moe_rows(base)
+    for a, b in zip(loaded.feats, artifact.feats):
+        for key in a:
+            assert a[key][1].shape == b[key][1].shape
+            assert torch.equal(a[key][1], b[key][1])

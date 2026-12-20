@@ -1204,7 +1204,7 @@ def fit_moe_probe(
 # Frozen MoE rows artifact + feature-name utilities (#103)
 # ---------------------------------------------------------------------------
 
-MOE_ROWS_SCHEMA = "hprobes-moe-rows-v1"
+MOE_ROWS_SCHEMA = "hprobes-moe-rows-v2"
 
 
 def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
@@ -1226,6 +1226,7 @@ def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
     gates_parts: List[np.ndarray] = []
     routing_parts: List[np.ndarray] = []
     act_offset = 0
+    gate_offset = 0
     routing_offset = 0
     feat_entries: List[List[Dict[str, Any]]] = []
     routing_specs: List[Dict[str, Any]] = []
@@ -1244,19 +1245,21 @@ def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
             )
             if a.ndim == 1:
                 a = a[None, :]
-            acts_parts.append(a)
-            gates_parts.append(g.reshape(-1))
+            g = g.reshape(-1)
+            acts_parts.append(a.reshape(-1))
+            gates_parts.append(g)
             row_entries.append(
                 {
                     "layer": layer,
                     "expert": expert if isinstance(expert, str) else int(expert),
                     "act_start": int(act_offset),
-                    "act_len": int(a.shape[0]),
-                    "gate_start": int(act_offset),
+                    "act_shape": [int(x) for x in a.shape],
+                    "gate_start": int(gate_offset),
                     "tokens": [int(t) for t in tokens],
                 }
             )
-            act_offset += int(a.shape[0])
+            act_offset += int(a.size)
+            gate_offset += int(g.size)
         feat_entries.append(row_entries)
         r = artifact.routings[ri]
         arr = np.asarray(r.detach().cpu().numpy() if hasattr(r, "detach") else r, dtype=np.int64)
@@ -1270,8 +1273,7 @@ def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
         acts_arr = np.concatenate(acts_parts, axis=0).astype(np.float32)
         gates_arr = np.concatenate(gates_parts, axis=0).astype(np.float32)
     else:
-        d_ff = int(artifact.capture_meta.get("intermediate_dim") or 0)
-        acts_arr = np.zeros((0, d_ff), dtype=np.float32)
+        acts_arr = np.zeros((0,), dtype=np.float32)
         gates_arr = np.zeros((0,), dtype=np.float32)
     routings_arr = (
         np.concatenate(routing_parts).astype(np.int64)
@@ -1338,10 +1340,14 @@ def load_moe_rows(base_path: str) -> "_MoEFeatures":
             else:
                 key = (int(ent["layer"]), int(expert))
             start = int(ent["act_start"])
-            length = int(ent["act_len"])
+            shape = [int(x) for x in ent["act_shape"]]
+            n_rows = shape[0]
+            n_elems = 1
+            for dim in shape:
+                n_elems *= dim
             gstart = int(ent["gate_start"])
-            a = _t.from_numpy(acts[start : start + length].copy())
-            g = _t.from_numpy(gates[gstart : gstart + length].copy())
+            a = _t.from_numpy(acts[start : start + n_elems].reshape(shape).copy())
+            g = _t.from_numpy(gates[gstart : gstart + n_rows].copy())
             feat[key] = ([int(t) for t in ent["tokens"]], a, g)
         feats.append(feat)
 
