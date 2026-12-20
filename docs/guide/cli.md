@@ -276,6 +276,48 @@ deltas with permutation p-values, gate entropy, Jaccard churn, and `cett_cross_c
 the fitted probe); with `--counterfactual` it carries `counterfactual` (`rescue`,
 `corruption`, `random` rows per dose, `self_swap` gate, donor matching).
 
+## `hprobes moe-extract`, `moe-fit`, `moe-validate`
+
+Split GPU → CPU → GPU workflow for MoE models (issue #103). Mirrors the dense
+`extract` → `fit` → `validate` stages: open-ended datasets use the consistency
+response protocol and dual-span answer/other rows; `--mcq` uses decision-token
+logits. MoE model loading should use `--experts-implementation eager`.
+
+```bash
+# GPU: freeze MoE rows (open-ended BioASQ; omit --mcq)
+hprobes moe-extract --model google/gemma-4-26B-A4B-it --data bioasq/train.parquet \
+  --samples 2000 --output features/gemma4_26b_bioasq --chat-template \
+  --dtype bfloat16 --attn-implementation eager --experts-implementation eager
+
+# or MCQ (MedQA)
+hprobes moe-extract --model google/gemma-4-26B-A4B-it --data medqa/test.jsonl \
+  --mcq --format medqa --output features/gemma4_26b_medqa \
+  --dtype bfloat16 --attn-implementation eager --experts-implementation eager
+
+# CPU: fit from frozen rows (no model loaded; auto -> newton-cd)
+hprobes moe-fit --features features/gemma4_26b_bioasq \
+  --output results/gemma4_26b_bioasq --solver auto --l1-c 1.0
+
+# GPU: causal alpha-scaling validation (active-only expert interventions)
+hprobes moe-validate --probe results/gemma4_26b_bioasq \
+  --model google/gemma-4-26B-A4B-it --alphas 0,1,2 --causal-samples 100 \
+  --random-baseline --dtype bfloat16 --attn-implementation eager --experts-implementation eager
+```
+
+- `moe-extract` writes frozen rows as `<output>.npz` + `<output>.json` with
+  `meta.provenance`; `moe-fit` writes a probe JSON with `provenance` and
+  records `solver_used`; `moe-validate` adds `causal_validation` and
+  `validation_provenance` to the probe JSON.
+- `moe-fit` supports `--score`, `--per-expert-top-n`, `--top-k`, `--min-active`,
+  `--normalize-write`, `--fusion`, `--stability`, `--stability-n-jobs`, and the
+  standard `--solver` choices (`auto` → `newton-cd`).
+- Causal validation scales selected routed/shared neuron features only while
+  their expert is active; routing-only columns are skipped and random controls
+  match layer/expert slots. Open-ended mode uses saved samples and generation
+  budgets; MCQ mode uses decision-token letter logits.
+- Existing one-shot `hprobes moe` remains for MCQ; use the staged commands for
+  open-ended or split-machine/CPU-fit workflows.
+
 ## `hprobes steer`
 
 Apply one inference-time steering intervention and print baseline vs steered
