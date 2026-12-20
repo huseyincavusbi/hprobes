@@ -123,11 +123,14 @@ class MoECapture:
         layer: int,
         col_norms: Optional[Dict[int, torch.Tensor]] = None,
         top_k: Optional[int] = None,
+        track_sketch: bool = True,
     ):
         self.num_experts = num_experts
         self.layer = layer
         self.col_norms = col_norms
         self.top_k = top_k
+        self.track_sketch = track_sketch
+        self._keep_tokens: Optional[List[int]] = None
         self.records: List[Dict[str, Any]] = []
         self.sketch = MoESketch(num_experts=num_experts)
         self._ctx: Dict[str, torch.Tensor] = {}
@@ -322,6 +325,10 @@ class MoECapture:
 
         return _Handle()
 
+    def set_keep_tokens(self, positions: Optional[List[int]]) -> None:
+        """Restrict recorded rows to selected flattened token positions (#107)."""
+        self._keep_tokens = sorted({int(p) for p in positions}) if positions is not None else None
+
     def record_expert(
         self,
         expert: int,
@@ -346,13 +353,24 @@ class MoECapture:
             # row-major over the (k, T) expert mask: same order as the family
             # loop's torch.where(expert_mask[expert_idx]) row replay.
             top_k_pos, token_idx = torch.where((top_k_index == expert).t())
+        if self._keep_tokens is not None:
+            keep = torch.as_tensor(
+                self._keep_tokens, dtype=token_idx.dtype, device=token_idx.device
+            )
+            mask = torch.isin(token_idx, keep)
+            if not bool(mask.any()):
+                return
+            token_idx = token_idx[mask]
+            top_k_pos = top_k_pos[mask]
+            activations = activations[mask]
         gates = top_k_weights[token_idx, top_k_pos]
         if activations.shape[0] != token_idx.shape[0]:
             raise ValueError(
                 f"activation rows {activations.shape[0]} != selected tokens {token_idx.shape[0]} "
                 f"for expert {expert}"
             )
-        self.sketch.update(self.layer, expert, activations, gates)
+        if self.track_sketch:
+            self.sketch.update(self.layer, expert, activations, gates)
         norm = ctx["token_norm"].to(activations.device)[token_idx]
         self.records.append(
             {
@@ -526,21 +544,40 @@ class SharedExpertCapture:
         self.acts: Optional[torch.Tensor] = None
         self.gates: Optional[torch.Tensor] = None
         self._handles: List[Any] = []
+        self._keep_tokens: Optional[List[int]] = None
+        self._keep_index: Optional[Dict[int, int]] = None
+
+    def set_keep_tokens(self, positions: Optional[List[int]]) -> None:
+        self._keep_tokens = sorted({int(p) for p in positions}) if positions is not None else None
 
     @property
     def available(self) -> bool:
         return self._down is not None
 
+    def _slice_keep(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.reshape(-1, x.shape[-1]) if x.ndim > 1 else x.reshape(-1)
+        if self._keep_tokens is None:
+            self._keep_index = None
+            return x
+        idx = torch.as_tensor(self._keep_tokens, dtype=torch.long, device=x.device)
+        self._keep_index = {pos: i for i, pos in enumerate(self._keep_tokens)}
+        return x.index_select(0, idx)
+
     def attach(self) -> "SharedExpertCapture":
         def hook_down(module, inputs, output):
             x = inputs[0].detach()
-            self.acts = x.reshape(-1, x.shape[-1]).float()
+            self.acts = self._slice_keep(x).float()
 
         self._handles.append(self._down.register_forward_hook(hook_down))
         if self._gate_mod is not None:
 
             def hook_gate(module, inputs, output):
                 self.gates = torch.sigmoid(output.detach().float().reshape(-1))
+                if self._keep_tokens is not None:
+                    idx = torch.as_tensor(
+                        self._keep_tokens, dtype=torch.long, device=self.gates.device
+                    )
+                    self.gates = self.gates.index_select(0, idx)
 
             self._handles.append(self._gate_mod.register_forward_hook(hook_gate))
         return self
@@ -556,11 +593,14 @@ class SharedExpertCapture:
 
     def decision_feature(self, pos: int) -> Optional[Tuple[List[int], torch.Tensor, torch.Tensor]]:
         """(tokens, acts, gates) for one token position, or None."""
-        if self.acts is None or pos >= self.acts.shape[0]:
+        if self.acts is None:
             return None
-        acts = self.acts[pos : pos + 1].cpu()
-        if self.gates is not None and pos < self.gates.shape[0]:
-            gates = self.gates[pos : pos + 1].cpu()
+        row = self._keep_index.get(pos) if self._keep_index is not None else pos
+        if row is None or row >= self.acts.shape[0]:
+            return None
+        acts = self.acts[row : row + 1].cpu()
+        if self.gates is not None and row < self.gates.shape[0]:
+            gates = self.gates[row : row + 1].cpu()
         else:
             gates = torch.ones(1)
         return [pos], acts, gates
