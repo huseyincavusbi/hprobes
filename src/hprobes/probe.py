@@ -2270,7 +2270,7 @@ class HProbes:
         )
         return base._fit_grid_from_prepared(prep, c_values, n_jobs)
 
-    def fit_moe(
+    def extract_moe_features(
         self,
         samples: List[Dict],
         question_key: str = "question",
@@ -2281,51 +2281,25 @@ class HProbes:
         per_expert_top_n: int = 64,
         top_k: int = 2000,
         min_active: int = 2,
-        routing_baseline: bool = True,
-        fusion: str = "concat",
         normalize_write: bool = False,
-        stability: Optional[bool] = None,
-        stability_runs: int = 5,
-    ) -> "HProbes":
-        """Discover H-Neurons on MoE models via active-only per-expert CETT (#41).
+    ):
+        """Capture active-only per-expert MoE features from MCQ samples (#41/#103).
 
-        Forwards run once per sample with :class:`hprobes.moe.MoECapture`
-        attached to every selected layer's experts module; prediction and
-        label come from the same forward's logits (dense-equivalent protocol).
-        Features are then selected two-stage and assembled sparse.
-
-        ``score`` selects the per-expert neuron ranking: ``mean_abs``
-        (default; ``sum|act|/n_samples`` with structural zeros), ``conditional``
-        (active-row mean), ``expected`` (gate-weighted expected contribution),
-        or ``variance`` (active-row variance).
-
-        ``normalize_write`` divides feature values by each layer's total FFN
-        write norm at the decision token, mirroring dense CETT (#41.2). Off by
-        default so previously reported numbers stay comparable.
-
-        ``routing_baseline`` fits the routing-only control probe on the same
-        samples (features = per-token expert indicators at the decision
-        token); ``fusion="concat"`` also fits the fused neuron+routing probe.
-        Results land in ``self.moe_``.
-
-        ``stability`` enables the full-pipeline bootstrap (#72); ``None`` uses
-        the probe's constructor setting. ``stability_runs`` defaults to 5.
+        Returns a frozen ``_MoEFeatures`` artifact (no fitting); :meth:`fit_moe`
+        wraps this for the one-shot path and the staged CLI wraps it with
+        :func:`hprobes.moe.save_moe_rows`.
         """
         from .moe import (
             _MOE_SCORES,
             MoECapture,
             SharedExpertCapture,
             _MoEFeatures,
-            fit_moe_probe,
         )
 
         if score not in _MOE_SCORES:
             raise ValueError(f"score must be one of {_MOE_SCORES}, got {score!r}")
         if top_k < 0:
             raise ValueError("top_k must be non-negative (0 = all features)")
-        if stability_runs < 1:
-            raise ValueError(f"stability_runs must be >= 1, got {stability_runs}")
-        do_stability = self.stability if stability is None else bool(stability)
 
         from .cett import _get_transformer_layers
 
@@ -2335,7 +2309,6 @@ class HProbes:
         self._layers = list(layers)
         self._letter_ids = self._get_letter_ids(space_prefixed=True)
         self._answer_cue = "\n\nAnswer:"
-        # MoE layout: intermediate dim from the stacked expert weights.
         self._layer_dims = {
             li: int(blocks[li].mlp.experts.down_proj.shape[2]) for li in self._layers
         }
@@ -2352,8 +2325,6 @@ class HProbes:
             handles.append(cap.attach(experts_mod))
             captures.append(cap)
 
-        # Always-on shared experts (Qwen2Moe / Qwen3.5-style) are captured
-        # read-only alongside the routed experts: same decision-token protocol.
         shared_captures: List[SharedExpertCapture] = []
         for li in self._layers:
             cap_s = SharedExpertCapture(blocks[li].mlp, li)
@@ -2361,9 +2332,6 @@ class HProbes:
                 cap_s.attach()
                 shared_captures.append(cap_s)
 
-        # Layer total-FFN-write norms (#41.2): hook each block's output so the
-        # probe can normalise like dense CETT (|z| * col_norms / ||h||). Only
-        # registered when requested -- no overhead for the default path.
         write_norm_cache: Dict[int, torch.Tensor] = {}
         write_handles = []
         if normalize_write:
@@ -2377,23 +2345,22 @@ class HProbes:
 
                 write_handles.append(blocks[li].mlp.register_forward_hook(make_write_hook(li)))
 
-        # Per-sample forward; capture stays active only during the forward.
         feats: List[Dict[Tuple[int, int], Tuple[List[int], torch.Tensor, torch.Tensor]]] = []
         routings: List[torch.Tensor] = []
         labels: List[int] = []
         prompts: List[str] = []
         per_sample: List[Dict] = []
         write_norms: List[Dict[int, float]] = []
+        valid_samples: List[Dict] = []
         try:
             for sample in samples:
                 if self.readout in ("generate", "both"):
                     raise NotImplementedError(
-                        "fit_moe supports readout='logits'; generation readout not wired yet"
+                        "extract_moe_features (MCQ) supports readout='logits'; "
+                        "open-ended MoE uses extract_moe_features_from_responses"
                     )
                 prompt = self._format_moe_prompt(sample, question_key, options_key)
                 full, decision_pos = self._moe_full_encoding(prompt)
-                # Per-forward records only: clear so sample k's features can
-                # never include sample j<k rows at a coincident position.
                 for cap in captures:
                     cap.clear_records()
                 for cap_s in shared_captures:
@@ -2411,6 +2378,7 @@ class HProbes:
                 labels.append(0 if is_correct else 1)
                 prompts.append(prompt)
                 per_sample.append({"is_correct": is_correct, "pred": pred, "gt": gt})
+                valid_samples.append(sample)
                 feats_sample = self._moe_decision_features(captures, decision_pos)
                 for cap_s in shared_captures:
                     shared = cap_s.decision_feature(decision_pos)
@@ -2444,7 +2412,7 @@ class HProbes:
         if not feats:
             raise ValueError("no valid samples — MoE extraction produced zero rows")
 
-        artifact = _MoEFeatures(
+        return _MoEFeatures(
             feats=feats,
             routings=routings,
             labels=np.array(labels),
@@ -2452,8 +2420,10 @@ class HProbes:
             per_sample=per_sample,
             write_norms=write_norms,
             capture_meta={
+                "mode": "mcq",
                 "layers": self._layers,
                 "num_experts": num_experts,
+                "intermediate_dim": self._intermediate_dim,
                 "shared_layers": [cap_s.layer for cap_s in shared_captures],
                 "model_fp": fingerprint_model(self.model, self._layers),
                 "score": score,
@@ -2462,6 +2432,342 @@ class HProbes:
                 "min_active": min_active,
                 "normalize_write": normalize_write,
             },
+            samples=valid_samples,
+            row_to_sample=list(range(len(valid_samples))),
+        )
+
+    def extract_moe_features_from_responses(
+        self,
+        samples: List[Dict],
+        question_key: str = "question",
+        response_key: str = "_response",
+        answer_tokens_key: str = "answer_tokens",
+        label_key: str = "_judge",
+        layers: Optional[List[int]] = None,
+        score: str = "mean_abs",
+        per_expert_top_n: int = 64,
+        top_k: int = 2000,
+        min_active: int = 2,
+        normalize_write: bool = False,
+    ):
+        """Open-ended dual-span MoE extraction for generated responses (#103).
+
+        Mirrors the dense open-ended protocol: each consistent sample produces
+        an answer-span row (label = correct/hallucinatory) and a non-answer-span
+        row (label 0). Routed experts are captured active-only and shared
+        experts are fused into the same feature dict; values are the mean over
+        the span of gate-weighted activations (structural zeros for inactive
+        tokens/experts), matching the dense span-mean aggregation.
+        """
+        from .moe import (
+            _MOE_SCORES,
+            MoECapture,
+            SharedExpertCapture,
+            _MoEFeatures,
+        )
+        from .cett import _get_transformer_layers
+
+        if score not in _MOE_SCORES:
+            raise ValueError(f"score must be one of {_MOE_SCORES}, got {score!r}")
+        blocks = _get_transformer_layers(self.model)
+        if layers is None:
+            layers = list(range(len(blocks)))
+        self._layers = list(layers)
+        self._layer_dims = {
+            li: int(blocks[li].mlp.experts.down_proj.shape[2]) for li in self._layers
+        }
+        self._intermediate_dim = self._layer_dims[self._layers[0]]
+
+        device = next(self.model.parameters()).device
+        captures: List[MoECapture] = []
+        handles = []
+        num_experts = None
+        for li in self._layers:
+            experts_mod = blocks[li].mlp.experts
+            num_experts = int(experts_mod.down_proj.shape[0])
+            cap = MoECapture(num_experts=num_experts, layer=li)
+            handles.append(cap.attach(experts_mod))
+            captures.append(cap)
+        shared_captures: List[SharedExpertCapture] = []
+        for li in self._layers:
+            cap_s = SharedExpertCapture(blocks[li].mlp, li)
+            if cap_s.available:
+                cap_s.attach()
+                shared_captures.append(cap_s)
+
+        write_norm_cache: Dict[int, torch.Tensor] = {}
+        write_handles = []
+        if normalize_write:
+            for li in self._layers:
+
+                def make_write_hook(idx: int):
+                    def hook(module, inputs, output):
+                        write_norm_cache[idx] = _mlp_write_norms(output)
+
+                    return hook
+
+                write_handles.append(blocks[li].mlp.register_forward_hook(make_write_hook(li)))
+
+        feats: List[Dict[Tuple[int, Any], Tuple[List[int], torch.Tensor, torch.Tensor]]] = []
+        routings: List[torch.Tensor] = []
+        labels: List[int] = []
+        prompts: List[str] = []
+        per_sample: List[Dict] = []
+        write_norms: List[Dict[int, float]] = []
+        valid_samples: List[Dict] = []
+        ans_rows: List[Tuple[Any, int, Any, Any, str, Dict, Dict]] = []
+        oth_rows: List[Tuple[Any, int, Any, Any, str, Dict, Dict]] = []
+        n_skipped = 0
+
+        def _empty_row_feats():
+            return {}
+
+        def _span_tensor_mask(tokens: torch.Tensor, start: int, end: int, answer: bool):
+            inside = (tokens >= start) & (tokens < end)
+            return inside if answer else ~inside
+
+        try:
+            for sample in samples:
+                raw_label = sample.get(label_key)
+                if raw_label is None:
+                    n_skipped += 1
+                    continue
+                is_correct = str(raw_label).lower() in ("true", "1", "t")
+                question = sample.get(question_key, "")
+                response = sample.get(response_key, "")
+                ans_tokens = sample.get(answer_tokens_key, [])
+                if (
+                    hasattr(self.tokenizer, "apply_chat_template")
+                    and getattr(self.tokenizer, "chat_template", None) is not None
+                ):
+                    full_text = self.tokenizer.apply_chat_template(
+                        [
+                            {"role": "user", "content": question},
+                            {"role": "assistant", "content": response},
+                        ],
+                        tokenize=False,
+                        add_generation_prompt=False,
+                    )
+                else:
+                    full_text = f"{question}\n{response}"
+                tokens = self._tokenize(full_text)
+                seq_len = int(tokens["input_ids"].shape[1])
+                span = (
+                    self._find_answer_span(tokens["input_ids"][0], ans_tokens)
+                    if ans_tokens
+                    else None
+                )
+                if span is not None:
+                    span_start, span_end = int(span[0]), int(span[1])
+                elif (
+                    hasattr(self.tokenizer, "apply_chat_template")
+                    and getattr(self.tokenizer, "chat_template", None) is not None
+                ):
+                    user_only = self.tokenizer.apply_chat_template(
+                        [{"role": "user", "content": question}],
+                        tokenize=False,
+                        add_generation_prompt=False,
+                    )
+                    user_tokens = self._tokenize(user_only)
+                    input_len = int(user_tokens["input_ids"].shape[1]) - 1
+                    span_start = input_len + 1
+                    span_end = seq_len
+                else:
+                    n_skipped += 1
+                    continue
+                if span_start < 0:
+                    span_start = 0
+                if span_end <= span_start or span_start >= seq_len:
+                    n_skipped += 1
+                    continue
+                span_end = min(span_end, seq_len)
+
+                for cap in captures:
+                    cap.clear_records()
+                for cap_s in shared_captures:
+                    cap_s.clear()
+                enc = {k: v.to(device) for k, v in tokens.items()}
+                with torch.no_grad():
+                    self.model(**enc)
+
+                answer_len = max(1, span_end - span_start)
+                other_len = max(1, seq_len - (span_end - span_start))
+                answer_feat: Dict[
+                    Tuple[int, Any], Tuple[List[int], torch.Tensor, torch.Tensor]
+                ] = {}
+                other_feat: Dict[Tuple[int, Any], Tuple[List[int], torch.Tensor, torch.Tensor]] = {}
+                for cap in captures:
+                    for rec in cap.records:
+                        toks = rec["tokens"]
+                        for tag, is_ans, feat in (
+                            ("ans", True, answer_feat),
+                            ("oth", False, other_feat),
+                        ):
+                            sel = _span_tensor_mask(toks, span_start, span_end, is_ans)
+                            if not bool(sel.any()):
+                                continue
+                            w = rec["acts"][sel].float() * rec["gates"][sel].float().unsqueeze(-1)
+                            denom = answer_len if is_ans else other_len
+                            agg = w.sum(dim=0) / denom
+                            if not bool(torch.any(agg != 0)):
+                                continue
+                            feat[(cap.layer, int(rec["expert"]))] = (
+                                [span_start],
+                                agg.unsqueeze(0).cpu(),
+                                torch.tensor([1.0]),
+                            )
+                for cap_s in shared_captures:
+                    if cap_s.acts is None:
+                        continue
+                    s_acts = cap_s.acts.float().cpu()
+                    s_gates = (
+                        cap_s.gates.float().cpu()
+                        if cap_s.gates is not None
+                        else torch.ones(s_acts.shape[0])
+                    )
+                    idx = torch.arange(s_acts.shape[0])
+                    for is_ans, feat in ((True, answer_feat), (False, other_feat)):
+                        sel = _span_tensor_mask(idx, span_start, span_end, is_ans)
+                        if not bool(sel.any()):
+                            continue
+                        w = s_acts[sel] * s_gates[sel].unsqueeze(-1)
+                        denom = answer_len if is_ans else other_len
+                        agg = w.sum(dim=0) / denom
+                        if not bool(torch.any(agg != 0)):
+                            continue
+                        feat[(cap_s.layer, "shared")] = (
+                            [span_start],
+                            agg.unsqueeze(0),
+                            torch.tensor([1.0]),
+                        )
+                # Representative routing rows (answer end token / sequence start).
+                ans_pos = min(max(span_end - 1, 0), seq_len - 1)
+                other_pos = 0 if not (span_start <= 0 < span_end) else min(span_end, seq_len - 1)
+                ans_routing = torch.stack([cap.routing_table()[ans_pos] for cap in captures])
+                oth_routing = torch.stack([cap.routing_table()[other_pos] for cap in captures])
+                if normalize_write:
+                    wn_ans, wn_oth = {}, {}
+                    for li in self._layers:
+                        missing = li not in write_norm_cache
+                        if missing:
+                            raise RuntimeError(
+                                "normalize_write=True but no FFN write norm was captured for "
+                                f"layer {li}; block mlp forward was not invoked."
+                            )
+                        norms = write_norm_cache[li]
+                        n_ans = norms[span_start:span_end]
+                        wn_ans[li] = float(n_ans.mean()) if n_ans.numel() else 1.0
+                        mask_oth = torch.ones(seq_len, dtype=torch.bool)
+                        mask_oth[span_start:span_end] = False
+                        n_oth = norms[mask_oth]
+                        wn_oth[li] = float(n_oth.mean()) if n_oth.numel() else 1.0
+                else:
+                    wn_ans, wn_oth = {}, {}
+
+                cleaned = {k: v for k, v in sample.items() if k not in ("_responses", "_judges")}
+                ans_rows.append(
+                    (
+                        answer_feat,
+                        0 if is_correct else 1,
+                        ans_routing,
+                        wn_ans,
+                        full_text,
+                        {"is_correct": is_correct},
+                        cleaned,
+                    )
+                )
+                oth_rows.append(
+                    (
+                        other_feat,
+                        0,
+                        oth_routing,
+                        wn_oth,
+                        full_text,
+                        {"is_correct": is_correct},
+                        cleaned,
+                    )
+                )
+        finally:
+            for h in handles:
+                h.remove()
+            for cap_s in shared_captures:
+                cap_s.remove()
+            for h in write_handles:
+                h.remove()
+
+        if not ans_rows and not oth_rows:
+            raise ValueError("no valid response samples — MoE extraction produced zero rows")
+        for feat, lab, routing, wn, full_text, ps, cleaned in ans_rows + oth_rows:
+            feats.append(feat)
+            labels.append(int(lab))
+            routings.append(routing)
+            write_norms.append(wn)
+            prompts.append(full_text)
+            per_sample.append(ps)
+            valid_samples.append(cleaned)
+        if n_skipped:
+            print(f"[hprobes] Skipped: {n_skipped}")
+        n_answer = len(ans_rows)
+        return _MoEFeatures(
+            feats=feats,
+            routings=routings,
+            labels=np.array(labels, dtype=np.int64),
+            prompts=prompts,
+            per_sample=per_sample,
+            write_norms=write_norms,
+            capture_meta={
+                "mode": "open_ended",
+                "n_answer_rows": int(n_answer),
+                "aggregation": "mean",
+                "layers": self._layers,
+                "num_experts": num_experts,
+                "intermediate_dim": self._intermediate_dim,
+                "shared_layers": [cap_s.layer for cap_s in shared_captures],
+                "model_fp": fingerprint_model(self.model, self._layers),
+                "score": score,
+                "per_expert_top_n": per_expert_top_n,
+                "top_k": top_k,
+                "min_active": min_active,
+                "normalize_write": normalize_write,
+            },
+            samples=valid_samples,
+            row_to_sample=list(range(n_answer)) + list(range(n_answer)),
+        )
+
+    def fit_moe(
+        self,
+        samples: List[Dict],
+        question_key: str = "question",
+        options_key: str = "options",
+        answer_key: str = "answer",
+        layers: Optional[List[int]] = None,
+        score: str = "mean_abs",
+        per_expert_top_n: int = 64,
+        top_k: int = 2000,
+        min_active: int = 2,
+        routing_baseline: bool = True,
+        fusion: str = "concat",
+        normalize_write: bool = False,
+        stability: Optional[bool] = None,
+        stability_runs: int = 5,
+    ) -> "HProbes":
+        """Discover H-Neurons on MoE models via active-only per-expert CETT (#41)."""
+        from .moe import fit_moe_probe
+
+        if stability_runs < 1:
+            raise ValueError(f"stability_runs must be >= 1, got {stability_runs}")
+        do_stability = self.stability if stability is None else bool(stability)
+        artifact = self.extract_moe_features(
+            samples,
+            question_key=question_key,
+            options_key=options_key,
+            answer_key=answer_key,
+            layers=layers,
+            score=score,
+            per_expert_top_n=per_expert_top_n,
+            top_k=top_k,
+            min_active=min_active,
+            normalize_write=normalize_write,
         )
         self.moe_ = fit_moe_probe(
             artifact,
@@ -2472,6 +2778,7 @@ class HProbes:
             stability=do_stability,
             stability_runs=stability_runs,
             stability_n_jobs=self.stability_n_jobs,
+            solver=self.solver,
         )
         if routing_baseline:
             self.moe_["routing_baseline"] = fit_moe_probe(
@@ -2480,6 +2787,7 @@ class HProbes:
                 validation_split=self.validation_split,
                 seed=self.seed,
                 routing_only=True,
+                solver=self.solver,
             )
         self.is_fitted_ = True
         return self

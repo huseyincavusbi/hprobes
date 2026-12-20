@@ -135,6 +135,9 @@ class MoECapture:
         # wrapped forward rescales the target expert's activation rows --
         # only where the expert was actually routed -- before down_proj.
         self._intervention: Optional[Dict[str, Any]] = None
+        # Multiple-expert interventions for probe-level alpha scaling (#103):
+        # {expert: {"features": [...], "alpha": float, "ablate": bool}}.
+        self._interventions: Dict[int, Dict[str, Any]] = {}
         # Counterfactual routing state (#42): when set, the wrapped forward
         # replaces the router's decisions (experts + gates) at the given
         # token positions before anything consumes them.
@@ -279,8 +282,12 @@ class MoECapture:
                         current_state, self_mod.gate_up_proj[expert_idx]
                     ).chunk(2, dim=-1)
                     act = self_mod.act_fn(gate) * up
-                    iv = cap._intervention
-                    if iv is not None and expert_idx == iv.get("expert"):
+                    iv = cap._interventions.get(expert_idx)
+                    if iv is None and cap._intervention is not None:
+                        legacy = cap._intervention
+                        if expert_idx == legacy.get("expert"):
+                            iv = legacy
+                    if iv is not None:
                         names = iv["features"]
                         if iv["ablate"]:
                             act = act.clone()
@@ -384,8 +391,28 @@ class MoECapture:
             "ablate": bool(ablate),
         }
 
+    def set_expert_interventions(
+        self,
+        interventions: Dict[int, List[int]],
+        alpha: Optional[float] = None,
+        ablate: bool = False,
+    ) -> None:
+        """Register interventions for multiple experts on this layer (#103)."""
+        if not ablate and alpha is None:
+            raise ValueError("pass ablate=True or an alpha scale")
+        for expert, features in interventions.items():
+            if not features:
+                continue
+            self._interventions[int(expert)] = {
+                "expert": int(expert),
+                "features": [int(j) for j in features],
+                "alpha": alpha,
+                "ablate": bool(ablate),
+            }
+
     def clear_intervention(self) -> None:
         self._intervention = None
+        self._interventions = {}
 
     def set_routing_override(
         self,
@@ -681,6 +708,10 @@ class _MoEFeatures:
     capture_meta: Dict[str, Any]
     # Per sample: layer -> ||layer FFN write|| at the decision token (#41.2).
     write_norms: List[Dict[int, float]] = field(default_factory=list)
+    # Optional row context / provenance for the staged pipeline (#103).
+    samples: List[Dict[str, Any]] = field(default_factory=list)
+    row_to_sample: List[int] = field(default_factory=list)
+    meta: Dict[str, Any] = field(default_factory=dict)
 
 
 def _expert_sort_key(expert: Any) -> Tuple[int, int]:
@@ -828,17 +859,38 @@ def _routing_matrix(artifact: "_MoEFeatures") -> Tuple[np.ndarray, List[str]]:
     return X, [f"L{lyr}:E{e}" for lyr, e in cols]
 
 
-def _probe_metrics(X: np.ndarray, y: np.ndarray, l1_C: float, seed: int) -> Dict[str, Any]:
+def _probe_metrics(
+    X: np.ndarray, y: np.ndarray, l1_C: float, seed: int, solver: str = "auto"
+) -> Dict[str, Any]:
     """L1 probe metrics with a permutation null (no positives => null result)."""
-    from sklearn.linear_model import LogisticRegression
+    from .probe import _fit_logistic, _require_solver_available, _resolve_solver
 
-    out: Dict[str, Any] = {"n_samples": int(X.shape[0]), "n_features": int(X.shape[1])}
+    solver_mode = solver or "auto"
+    resolved = _resolve_solver(solver_mode)
+    _require_solver_available(resolved)
+    out: Dict[str, Any] = {
+        "n_samples": int(X.shape[0]),
+        "n_features": int(X.shape[1]),
+        "solver": solver_mode,
+    }
     if X.shape[1] == 0 or len(np.unique(y)) < 2:
-        return {**out, "n_selected": 0, "selected": [], "llr": 0.0, "perm_p": 1.0}
-    clf = LogisticRegression(
-        solver="liblinear", l1_ratio=1, alpha=1.0 / l1_C, max_iter=1000, random_state=seed
+        return {
+            **out,
+            "solver_used": resolved,
+            "n_selected": 0,
+            "selected": [],
+            "llr": 0.0,
+            "perm_p": 1.0,
+        }
+    clf, solver_used = _fit_logistic(
+        X,
+        y,
+        resolved,
+        l1_ratio=1,
+        alpha=1.0 / l1_C,
+        max_iter=1000,
+        random_state=seed,
     )
-    clf.fit(X, y)
     coef = clf.coef_[0]
     selected = np.where(coef > 0)[0].tolist()
     llr = float(clf.decision_function(X) @ (2 * y - 1)).__float__()
@@ -847,15 +899,21 @@ def _probe_metrics(X: np.ndarray, y: np.ndarray, l1_C: float, seed: int) -> Dict
     null = []
     for _ in range(200):
         yp = rng.permutation(y)
-        c = LogisticRegression(
-            solver="liblinear", l1_ratio=1, alpha=1.0 / l1_C, max_iter=1000, random_state=seed
+        c, _ = _fit_logistic(
+            X,
+            yp,
+            resolved,
+            l1_ratio=1,
+            alpha=1.0 / l1_C,
+            max_iter=1000,
+            random_state=seed,
         )
-        c.fit(X, yp)
         null.append(float(c.decision_function(X) @ (2 * yp - 1)))
     null_arr = np.sort(np.asarray(null))
     perm_p = float((1 + (null_arr >= llr).sum()) / (1 + len(null_arr)))
     return {
         **out,
+        "solver_used": solver_used,
         "n_selected": len(selected),
         "selected": selected,
         "llr": llr,
@@ -911,9 +969,10 @@ def _fit_selected_moe_features(
     seed: int,
     fusion: str = "concat",
     routing_only: bool = False,
+    solver: str = "auto",
 ) -> set[str]:
     """Fit the same L1 on a resampled artifact; return selected feature names."""
-    from sklearn.linear_model import LogisticRegression
+    from .probe import _fit_logistic, _require_solver_available, _resolve_solver
 
     y = np.asarray(artifact.labels)
     if len(np.unique(y)) < 2:
@@ -925,14 +984,17 @@ def _fit_selected_moe_features(
     if X.shape[1] == 0:
         return set()
 
-    clf = LogisticRegression(
-        solver="liblinear",
+    resolved = _resolve_solver(solver or "auto")
+    _require_solver_available(resolved)
+    clf, _ = _fit_logistic(
+        X,
+        y,
+        resolved,
         l1_ratio=1,
         alpha=1.0 / l1_C,
         max_iter=1000,
         random_state=seed,
     )
-    clf.fit(X, y)
     return {names[int(j)] for j in np.where(clf.coef_[0] > 0)[0]}
 
 
@@ -945,6 +1007,7 @@ def _run_moe_stability_check(
     n_runs: int = 5,
     base_seed: int = 42,
     n_jobs: Union[int, str, None] = None,
+    solver: str = "auto",
 ) -> Dict[str, Any]:
     """Full-pipeline bootstrap for MoE probes (#72).
 
@@ -977,6 +1040,7 @@ def _run_moe_stability_check(
             seed=base_seed + seed_offset + 1,
             fusion=fusion,
             routing_only=routing_only,
+            solver=solver,
         )
 
     n_jobs_resolved = _resolve_stability_jobs(n_jobs, n_samples, n_features, n_runs)
@@ -1053,6 +1117,7 @@ def fit_moe_probe(
     stability: bool = False,
     stability_runs: int = 5,
     stability_n_jobs: Union[int, str, None] = None,
+    solver: str = "auto",
 ) -> Dict[str, Any]:
     """Fit a probe on decision-token MoE features (#41).
 
@@ -1071,7 +1136,7 @@ def fit_moe_probe(
 
     y = np.asarray(artifact.labels)
     X, names, design = _moe_design_matrix(artifact, fusion=fusion, routing_only=routing_only)
-    metrics = _probe_metrics(X, y, l1_C, seed)
+    metrics = _probe_metrics(X, y, l1_C, seed, solver=solver)
     metrics["feature_names"] = names
     if routing_only:
         metrics["kind"] = "routing_only"
@@ -1090,5 +1155,215 @@ def fit_moe_probe(
             n_runs=stability_runs,
             base_seed=seed,
             n_jobs=stability_n_jobs,
+            solver=solver,
         )
     return metrics
+
+
+# ---------------------------------------------------------------------------
+# Frozen MoE rows artifact + feature-name utilities (#103)
+# ---------------------------------------------------------------------------
+
+MOE_ROWS_SCHEMA = "hprobes-moe-rows-v1"
+
+
+def save_moe_rows(artifact: "_MoEFeatures", base_path: str) -> List[str]:
+    """Persist a captured ``_MoEFeatures`` artifact as ``<base>.npz`` + ``<base>.json``.
+
+    Sparse per-(row, layer, expert) activation records are stored in a flat
+    float32 array with offsets in the JSON descriptor, so frozen MoE rows can
+    be moved to a CPU machine and fitted without the model.
+    """
+    import json as _json
+    from pathlib import Path
+
+    base = Path(base_path)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    npz_path = base.with_suffix(".npz")
+    json_path = base.with_suffix(".json")
+
+    acts_parts: List[np.ndarray] = []
+    gates_parts: List[np.ndarray] = []
+    routing_parts: List[np.ndarray] = []
+    act_offset = 0
+    routing_offset = 0
+    feat_entries: List[List[Dict[str, Any]]] = []
+    routing_specs: List[Dict[str, Any]] = []
+    for ri, feat in enumerate(artifact.feats):
+        row_entries: List[Dict[str, Any]] = []
+        for key, (tokens, acts, gates) in feat.items():
+            layer = int(key[0])
+            expert = key[1]
+            a = np.asarray(
+                acts.detach().cpu().float().numpy() if hasattr(acts, "detach") else acts,
+                dtype=np.float32,
+            )
+            g = np.asarray(
+                gates.detach().cpu().float().numpy() if hasattr(gates, "detach") else gates,
+                dtype=np.float32,
+            )
+            if a.ndim == 1:
+                a = a[None, :]
+            acts_parts.append(a)
+            gates_parts.append(g.reshape(-1))
+            row_entries.append(
+                {
+                    "layer": layer,
+                    "expert": expert if isinstance(expert, str) else int(expert),
+                    "act_start": int(act_offset),
+                    "act_len": int(a.shape[0]),
+                    "gate_start": int(act_offset),
+                    "tokens": [int(t) for t in tokens],
+                }
+            )
+            act_offset += int(a.shape[0])
+        feat_entries.append(row_entries)
+        r = artifact.routings[ri]
+        arr = np.asarray(r.detach().cpu().numpy() if hasattr(r, "detach") else r, dtype=np.int64)
+        routing_parts.append(arr.reshape(-1))
+        routing_specs.append(
+            {"shape": list(arr.shape), "start": int(routing_offset), "len": int(arr.size)}
+        )
+        routing_offset += int(arr.size)
+
+    if acts_parts:
+        acts_arr = np.concatenate(acts_parts, axis=0).astype(np.float32)
+        gates_arr = np.concatenate(gates_parts, axis=0).astype(np.float32)
+    else:
+        d_ff = int(artifact.capture_meta.get("intermediate_dim") or 0)
+        acts_arr = np.zeros((0, d_ff), dtype=np.float32)
+        gates_arr = np.zeros((0,), dtype=np.float32)
+    routings_arr = (
+        np.concatenate(routing_parts).astype(np.int64)
+        if routing_parts
+        else np.zeros((0,), dtype=np.int64)
+    )
+    np.savez_compressed(
+        npz_path,
+        acts=acts_arr,
+        gates=gates_arr,
+        routings=routings_arr,
+    )
+    doc = {
+        "schema": MOE_ROWS_SCHEMA,
+        "labels": [int(x) for x in np.asarray(artifact.labels).tolist()],
+        "prompts": list(artifact.prompts),
+        "per_sample": list(artifact.per_sample),
+        "samples": list(artifact.samples),
+        "row_to_sample": [
+            int(x) for x in (artifact.row_to_sample or list(range(len(artifact.feats))))
+        ],
+        "write_norms": [
+            {str(int(k)): float(v) for k, v in wn.items()} for wn in artifact.write_norms
+        ],
+        "capture_meta": artifact.capture_meta,
+        "meta": artifact.meta,
+        "feat_entries": feat_entries,
+        "routings": routing_specs,
+    }
+    json_path.write_text(_json.dumps(doc, default=str))
+    return [str(npz_path), str(json_path)]
+
+
+def load_moe_rows(base_path: str) -> "_MoEFeatures":
+    """Reload frozen MoE rows written by :func:`save_moe_rows`."""
+    import json as _json
+    from pathlib import Path
+
+    import torch as _t
+
+    base = Path(base_path)
+    npz_path = base.with_suffix(".npz")
+    json_path = base.with_suffix(".json")
+    missing = [str(p) for p in (npz_path, json_path) if not p.exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"frozen MoE rows incomplete at {base}: missing {', '.join(missing)}"
+        )
+    doc = _json.loads(json_path.read_text())
+    if doc.get("schema") != MOE_ROWS_SCHEMA:
+        raise ValueError(f"unsupported frozen MoE rows schema: {doc.get('schema')!r}")
+    with np.load(npz_path) as data:
+        acts = np.asarray(data["acts"])
+        gates = np.asarray(data["gates"])
+        routings = np.asarray(data["routings"])
+
+    feats: List[Dict[Tuple[int, Any], Tuple[List[int], _t.Tensor, _t.Tensor]]] = []
+    for row_entries in doc["feat_entries"]:
+        feat: Dict[Tuple[int, Any], Tuple[List[int], _t.Tensor, _t.Tensor]] = {}
+        for ent in row_entries:
+            expert = ent["expert"]
+            if expert == "shared":
+                key = (int(ent["layer"]), "shared")
+            else:
+                key = (int(ent["layer"]), int(expert))
+            start = int(ent["act_start"])
+            length = int(ent["act_len"])
+            gstart = int(ent["gate_start"])
+            a = _t.from_numpy(acts[start : start + length].copy())
+            g = _t.from_numpy(gates[gstart : gstart + length].copy())
+            feat[key] = ([int(t) for t in ent["tokens"]], a, g)
+        feats.append(feat)
+
+    routings_list: List[_t.Tensor] = []
+    for spec in doc["routings"]:
+        start = int(spec["start"])
+        length = int(spec["len"])
+        arr = routings[start : start + length].reshape(spec["shape"]).copy()
+        routings_list.append(_t.from_numpy(arr))
+    labels = np.asarray(doc["labels"], dtype=np.int64)
+    write_norms = [{int(k): float(v) for k, v in wn.items()} for wn in doc.get("write_norms", [])]
+    return _MoEFeatures(
+        feats=feats,
+        routings=routings_list,
+        labels=labels,
+        prompts=list(doc.get("prompts", [])),
+        per_sample=list(doc.get("per_sample", [])),
+        capture_meta=dict(doc.get("capture_meta", {})),
+        write_norms=write_norms,
+        samples=list(doc.get("samples", [])),
+        row_to_sample=[int(x) for x in doc.get("row_to_sample", list(range(len(feats))))],
+        meta=dict(doc.get("meta", {})),
+    )
+
+
+def parse_moe_feature_name(name: str) -> Optional[Tuple[int, Any, int]]:
+    """Parse ``L{l}:E{e}:N{n}`` / ``L{l}:S:N{n}`` into (layer, expert|"shared", neuron).
+
+    Returns None for routing-only columns (``L{l}:E{e}``) which cannot be
+    neuron-scaled.
+    """
+    import re as _re
+
+    m = _re.fullmatch(r"L(\d+):E(\d+):N(\d+)", name)
+    if m:
+        return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    m = _re.fullmatch(r"L(\d+):S:N(\d+)", name)
+    if m:
+        return int(m.group(1)), "shared", int(m.group(2))
+    return None
+
+
+def moe_intervention_maps(
+    feature_names: List[str],
+) -> Tuple[Dict[int, Dict[int, List[int]]], Dict[int, List[int]], List[str]]:
+    """Group selected MoE feature names into routed/shared intervention maps.
+
+    Returns ``(routed, shared, skipped)`` where ``routed[layer][expert]`` is a
+    list of neuron indices, ``shared[layer]`` is a list of neuron indices, and
+    ``skipped`` lists routing-only feature names that cannot be neuron-scaled.
+    """
+    routed: Dict[int, Dict[int, List[int]]] = {}
+    shared: Dict[int, List[int]] = {}
+    skipped: List[str] = []
+    for name in feature_names:
+        parsed = parse_moe_feature_name(name)
+        if parsed is None:
+            skipped.append(name)
+            continue
+        layer, expert, neuron = parsed
+        if expert == "shared":
+            shared.setdefault(layer, []).append(neuron)
+        else:
+            routed.setdefault(layer, {}).setdefault(int(expert), []).append(neuron)
+    return routed, shared, skipped
