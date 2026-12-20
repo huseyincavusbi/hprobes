@@ -321,3 +321,73 @@ def test_moe_staged_cli_mcq_end_to_end(monkeypatch, tmp_path):
     assert "1.0" in validated["causal_validation"]["h_neurons"]
     assert "random_baseline" in validated["causal_validation"]
     assert validated["validation_provenance"]["role"] == "validate"
+
+
+def test_gemma4_style_block_layout_supported():
+    """Gemma 4 MoE keeps experts on the decoder block + dense mlp branch."""
+
+    from hprobes.moe import SharedExpertCapture, moe_experts_module, moe_shared_down_proj
+
+    class _Gemma4Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = torch.nn.Sequential()  # placeholder replaced below
+            self.mlp = torch.nn.Module()
+            self.mlp.down_proj = torch.nn.Linear(6, 8, bias=False)
+            self.experts = _fake_moe._FakeMoEExperts(num_experts=4, d_model=8, d_ff=6)
+
+    block = _Gemma4Block()
+    assert moe_experts_module(block) is block.experts
+    assert moe_shared_down_proj(block) is block.mlp.down_proj
+    cap = SharedExpertCapture(block.mlp, 0)
+    assert cap.available
+    cap.attach()
+    x = torch.randn(3, 6)
+    block.mlp.down_proj(x)
+    cap.remove()
+    assert cap.acts is not None and cap.acts.shape == (3, 6)
+
+
+def test_gemma4_style_moe_extraction_with_fake_model():
+    """Fake Gemma-4-like decoder block (block.experts + block.mlp) extracts rows."""
+
+    class _Gemma4FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = torch.nn.Module()
+            self.mlp.down_proj = torch.nn.Linear(8, 8, bias=False)
+            self.experts = _fake_moe._FakeMoEExperts(num_experts=4, d_model=8, d_ff=6)
+
+    class _Gemma4FakeModel(_fake_moe._FakeMoEModel):
+        def __init__(self):
+            super().__init__()
+            layer = _Gemma4FakeLayer()
+            self.model.layers = torch.nn.ModuleList([layer])
+
+        def forward(self, input_ids=None, attention_mask=None, **kw):
+            from types import SimpleNamespace
+
+            ids = input_ids[0]
+            hidden = self.embed(ids)
+            e0 = ids % self.num_experts
+            e1 = (ids + 1) % self.num_experts
+            top_k_index = torch.stack([e0, e1], dim=-1)
+            weights = torch.full(top_k_index.shape, 1.0 / self.k, dtype=torch.float)
+            layer = self.model.layers[0]
+            dense = layer.mlp.down_proj(hidden)
+            out = layer.experts(hidden, top_k_index, weights)
+            logits = self.head(hidden + dense + out)
+            return SimpleNamespace(logits=logits.unsqueeze(0))
+
+    model = _Gemma4FakeModel()
+    tok = _Tokenizer()
+    samples = _mcq_samples(6)
+    probe = HProbes(model, tok, l1_C=1.0, seed=42, readout="logits")
+    artifact = probe.extract_moe_features(
+        samples, layers=[0], per_expert_top_n=2, top_k=8, min_active=1
+    )
+    assert len(artifact.feats) == 6
+    assert artifact.capture_meta["num_experts"] == 4
+    assert artifact.capture_meta["shared_layers"] == [0]
+    # shared dense MLP branch captured as (layer, "shared")
+    assert any((0, "shared") in f for f in artifact.feats)
