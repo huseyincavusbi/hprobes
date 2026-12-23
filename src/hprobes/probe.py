@@ -798,7 +798,11 @@ def _select_cluster_representatives(
         X_sub = X_train
         idx_sampled = np.arange(n_features)
 
-    corr = np.abs(np.corrcoef(X_sub.T))
+    # Constant columns make np.corrcoef emit NaN; treat them as uncorrelated so
+    # clustering still receives a finite distance matrix (e.g. unused MoE experts).
+    with np.errstate(invalid="ignore", divide="ignore"):
+        corr = np.abs(np.corrcoef(X_sub.T))
+        corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
     np.fill_diagonal(corr, 0)
     dist = 1 - corr
     np.fill_diagonal(dist, 0)
@@ -2824,6 +2828,9 @@ class HProbes:
             stability_runs=stability_runs,
             stability_n_jobs=self.stability_n_jobs,
             solver=self.solver,
+            check_l2=self.check_l2,
+            correlation=self.correlation,
+            cluster=self.cluster,
         )
         if routing_baseline:
             self.moe_["routing_baseline"] = fit_moe_probe(

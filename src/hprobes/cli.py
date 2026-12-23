@@ -2157,6 +2157,9 @@ def cmd_moe_fit(args: argparse.Namespace) -> None:
         stability=args.stability,
         stability_n_jobs=args.stability_n_jobs,
         solver=args.solver,
+        check_l2=bool(getattr(args, "check_l2", False)),
+        correlation=bool(getattr(args, "correlation", False)),
+        cluster=bool(getattr(args, "cluster", False)),
     )
     if args.routing_baseline:
         main_metrics["routing_baseline"] = fit_moe_probe(
@@ -2179,6 +2182,24 @@ def cmd_moe_fit(args: argparse.Namespace) -> None:
         print(
             f"  Stability:   {st['neurons_consistent_all_runs']} features across {st['n_runs']} runs  "
             f"| Jaccard mean={st['jaccard_mean']:.3f}"
+        )
+    if main_metrics.get("l2"):
+        l2 = main_metrics["l2"]
+        print(
+            f"  L2 check:    overlap={l2['l2_overlap_count']}/{l2['n_l1_neurons']} "
+            f"| weight concentration={l2['l2_weight_concentration']:.3f}"
+        )
+    if main_metrics.get("correlation"):
+        corr = main_metrics["correlation"]
+        print(
+            f"  Correlation: {corr['n_high_correlation']}/{corr['n_neurons']} "
+            "selected features >0.7 max |r|"
+        )
+    if main_metrics.get("cluster"):
+        cl = main_metrics["cluster"]
+        print(
+            f"  Cluster:     {cl['n_clusters']} groups from {cl['n_features_raw']} features "
+            f"(threshold={cl['correlation_threshold']})"
         )
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2218,6 +2239,9 @@ def cmd_moe_fit(args: argparse.Namespace) -> None:
             "seed": args.seed,
             "stability": bool(args.stability),
             "stability_n_jobs": args.stability_n_jobs,
+            "l2": bool(getattr(args, "check_l2", False)),
+            "correlation": bool(getattr(args, "correlation", False)),
+            "cluster": bool(getattr(args, "cluster", False)),
             "open_answer": meta.get("open_answer"),
             "answer_key": meta.get("answer_key", "answer_idx"),
             "options_key": meta.get("options_key", "options"),
@@ -2258,6 +2282,9 @@ def cmd_moe_fit(args: argparse.Namespace) -> None:
                 "validation_split": args.validation_split,
                 "seed": args.seed,
                 "mode": mode,
+                "l2": bool(getattr(args, "check_l2", False)),
+                "correlation": bool(getattr(args, "correlation", False)),
+                "cluster": bool(getattr(args, "cluster", False)),
             },
             data={
                 "features": str(args.features),
@@ -2270,6 +2297,9 @@ def cmd_moe_fit(args: argparse.Namespace) -> None:
             fingerprint=cm.get("model_fp"),
         ),
     }
+    for key in ("l2", "correlation", "cluster"):
+        if key in main_metrics:
+            payload[key] = main_metrics[key]
     json_path.write_text(json.dumps(payload, indent=2, default=_json_default))
     print(f"\n  Saved → {json_path}")
     print(sep + "\n")
@@ -2453,9 +2483,6 @@ def cmd_moe(args: argparse.Namespace) -> None:
         flag
         for flag in (
             "--alphas",
-            "--l2",
-            "--correlation",
-            "--cluster",
             "--random-baseline",
         )
         if flag in sys.argv
@@ -2505,6 +2532,9 @@ def cmd_moe(args: argparse.Namespace) -> None:
         solver=getattr(args, "solver", "auto"),
         stability=args.stability,
         stability_n_jobs=args.stability_n_jobs,
+        check_l2=args.check_l2,
+        correlation=args.correlation,
+        cluster=args.cluster,
     )
     probe.fit_moe(
         samples,
@@ -2539,6 +2569,24 @@ def cmd_moe(args: argparse.Namespace) -> None:
         print(
             f"  Stability:   {stability['neurons_consistent_all_runs']} features across "
             f"{stability['n_runs']} runs  |  Jaccard mean={stability['jaccard_mean']:.3f}"
+        )
+    if m.get("l2"):
+        l2 = m["l2"]
+        print(
+            f"  L2 check:    overlap={l2['l2_overlap_count']}/{l2['n_l1_neurons']} "
+            f"| weight concentration={l2['l2_weight_concentration']:.3f}"
+        )
+    if m.get("correlation"):
+        corr = m["correlation"]
+        print(
+            f"  Correlation: {corr['n_high_correlation']}/{corr['n_neurons']} "
+            "selected features >0.7 max |r|"
+        )
+    if m.get("cluster"):
+        cl = m["cluster"]
+        print(
+            f"  Cluster:     {cl['n_clusters']} groups from {cl['n_features_raw']} features "
+            f"(threshold={cl['correlation_threshold']})"
         )
 
     if args.n_perm < 1:
@@ -2619,6 +2667,9 @@ def cmd_moe(args: argparse.Namespace) -> None:
             "seed": args.seed,
             "stability": args.stability,
             "stability_n_jobs": args.stability_n_jobs,
+            "l2": args.check_l2,
+            "correlation": args.correlation,
+            "cluster": args.cluster,
             "mode": "mcq",
         },
         data={"dataset": str(args.data), "n_samples": len(samples)},
@@ -2652,10 +2703,16 @@ def cmd_moe(args: argparse.Namespace) -> None:
             "seed": args.seed,
             "stability": args.stability,
             "stability_n_jobs": args.stability_n_jobs,
+            "l2": args.check_l2,
+            "correlation": args.correlation,
+            "cluster": args.cluster,
         },
         "moe": probe.moe_,
         "provenance": moe_provenance,
     }
+    for key in ("l2", "correlation", "cluster"):
+        if key in (probe.moe_ or {}):
+            payload[key] = probe.moe_[key]
     if routing_analysis is not None:
         payload["routing_analysis"] = routing_analysis
     if counterfactual is not None:
@@ -3995,6 +4052,28 @@ def main() -> None:
         type=_parse_stability_jobs,
         default=None,
         dest="stability_n_jobs",
+    )
+    mfit_p.add_argument(
+        "--l2",
+        action="store_true",
+        dest="check_l2",
+        default=False,
+        help="Run L2 regression alongside L1 to check for collinearity",
+    )
+    mfit_p.add_argument(
+        "--correlation",
+        action="store_true",
+        dest="correlation",
+        default=False,
+        help="Compute max feature-feature correlation for each selected MoE H-Neuron",
+    )
+    mfit_p.add_argument(
+        "--cluster",
+        action="store_true",
+        dest="cluster",
+        default=False,
+        help="Use hierarchical clustering to select one representative per correlated "
+        "feature group before L1",
     )
     mfit_p.add_argument("--validation-split", type=float, default=0.2, dest="validation_split")
     mfit_p.add_argument("--seed", type=int, default=42)

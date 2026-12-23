@@ -708,6 +708,65 @@ class TestMoEProbeFit:
             for name in feature_set
         )
 
+    def test_moe_diagnostics_l2_correlation_cluster(self):
+        from hprobes.moe import _moe_design_matrix, fit_moe_probe
+
+        art = self._artifact()
+        _, base_names, _ = _moe_design_matrix(art, fusion="concat")
+        out = fit_moe_probe(
+            art,
+            l1_C=1.0,
+            seed=42,
+            check_l2=True,
+            correlation=True,
+            cluster=True,
+            stability=True,
+            stability_runs=2,
+            stability_n_jobs=1,
+            solver="auto",
+        )
+        assert out["cluster"]["n_features_raw"] == len(base_names)
+        assert all(name in set(base_names) for name in out["feature_names"])
+        assert out["selected"], "planted signal should select at least one feature"
+        assert all(0 <= int(i) < len(out["feature_names"]) for i in out["selected"])
+        l2 = out["l2"]
+        assert l2["n_l1_neurons"] == len(out["selected"])
+        assert 0.0 <= l2["l2_overlap_ratio"] <= 1.0
+        assert len(l2["l2_top_indices"]) == len(out["selected"])
+        assert len(l2["l2_top_feature_names"]) == len(out["selected"])
+        assert all(name in set(base_names) for name in l2["l2_top_feature_names"])
+        corr = out["correlation"]
+        assert corr["n_neurons"] == len(out["selected"])
+        assert len(corr["max_correlations"]) == len(out["selected"])
+        assert all(np.isfinite(corr["max_correlations"]))
+        stability = out["stability"]
+        assert stability["n_features"] == len(out["feature_names"])
+        assert len(stability["per_run_feature_sets"]) == 2
+
+    def test_moe_diagnostics_off_by_default(self):
+        from hprobes.moe import fit_moe_probe
+
+        out = fit_moe_probe(self._artifact(), l1_C=1.0, seed=42)
+        assert "l2" not in out
+        assert "correlation" not in out
+        assert "cluster" not in out
+
+    def test_moe_cluster_handles_constant_routing_columns(self):
+        from dataclasses import replace
+
+        from hprobes.moe import _moe_design_matrix, fit_moe_probe
+
+        art = self._artifact()
+        cm = dict(art.capture_meta)
+        cm["num_experts"] = 4  # experts 2 and 3 never routed -> constant zero columns
+        art4 = replace(art, capture_meta=cm)
+        _, base_names, _ = _moe_design_matrix(art4, fusion="concat")
+        out = fit_moe_probe(art4, l1_C=1.0, seed=42, check_l2=True, correlation=True, cluster=True)
+        assert out["cluster"]["n_features_raw"] == len(base_names)
+        assert np.isfinite(out["cluster"]["n_clusters"])
+        assert all(name in set(base_names) for name in out["feature_names"])
+        assert "l2" in out and "correlation" in out
+
     def test_top_k_zero_keeps_all_candidates(self):
         from hprobes.moe import _design_from_features
 

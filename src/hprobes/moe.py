@@ -1049,10 +1049,16 @@ def _fit_selected_moe_features(
     seed: int,
     fusion: str = "concat",
     routing_only: bool = False,
+    cluster: bool = False,
     solver: str = "auto",
 ) -> set[str]:
     """Fit the same L1 on a resampled artifact; return selected feature names."""
-    from .probe import _fit_logistic, _require_solver_available, _resolve_solver
+    from .probe import (
+        _fit_logistic,
+        _require_solver_available,
+        _resolve_solver,
+        _select_cluster_representatives,
+    )
 
     y = np.asarray(artifact.labels)
     if len(np.unique(y)) < 2:
@@ -1063,6 +1069,12 @@ def _fit_selected_moe_features(
     X, names, _ = _moe_design_matrix(artifact, fusion=fusion, routing_only=routing_only)
     if X.shape[1] == 0:
         return set()
+    if cluster:
+        reps, _ = _select_cluster_representatives(X)
+        X = X[:, reps]
+        names = [names[int(i)] for i in reps]
+        if X.shape[1] == 0:
+            return set()
 
     resolved = _resolve_solver(solver or "auto")
     _require_solver_available(resolved)
@@ -1084,6 +1096,7 @@ def _run_moe_stability_check(
     n_features: int,
     fusion: str = "concat",
     routing_only: bool = False,
+    cluster: bool = False,
     n_runs: int = 5,
     base_seed: int = 42,
     n_jobs: Union[int, str, None] = None,
@@ -1120,6 +1133,7 @@ def _run_moe_stability_check(
             seed=base_seed + seed_offset + 1,
             fusion=fusion,
             routing_only=routing_only,
+            cluster=cluster,
             solver=solver,
         )
 
@@ -1198,6 +1212,9 @@ def fit_moe_probe(
     stability_runs: int = 5,
     stability_n_jobs: Union[int, str, None] = None,
     solver: str = "auto",
+    check_l2: bool = False,
+    correlation: bool = False,
+    cluster: bool = False,
 ) -> Dict[str, Any]:
     """Fit a probe on decision-token MoE features (#41).
 
@@ -1210,28 +1227,67 @@ def fit_moe_probe(
     resamples samples, rebuilds the design, refits L1, and records the named
     selected features. ``stability_n_jobs`` uses the dense resolver.
 
+    ``check_l2``, ``correlation``, and ``cluster`` mirror the dense probe
+    diagnostics on the MoE design matrix. ``cluster`` selects one
+    representative per correlated feature group before L1 (and is applied
+    inside each stability replicate too); ``l2`` and ``correlation`` run on
+    the final L1 design/selection. Note ``validation_split`` is recorded for
+    parity but MoE fits use the full design matrix, so diagnostics operate on
+    the same matrix as the fit.
+
     ``top_k=0`` in ``capture_meta`` keeps **all** candidates (no global cap),
     matching the dense path's "0 = all features" convention.
     """
+    from .probe import (
+        _run_correlation_check,
+        _run_l2_check,
+        _select_cluster_representatives,
+    )
 
     y = np.asarray(artifact.labels)
     X, names, design = _moe_design_matrix(artifact, fusion=fusion, routing_only=routing_only)
-    metrics = _probe_metrics(X, y, l1_C, seed, solver=solver)
-    metrics["feature_names"] = names
+    X_fit = X
+    names_fit = names
+    cluster_info = None
+    if cluster:
+        reps, cluster_info = _select_cluster_representatives(X)
+        X_fit = X[:, reps]
+        names_fit = [names[int(i)] for i in reps]
+
+    metrics = _probe_metrics(X_fit, y, l1_C, seed, solver=solver)
+    metrics["feature_names"] = names_fit
     if routing_only:
         metrics["kind"] = "routing_only"
     else:
         metrics["kind"] = "neuron"
         metrics["n_candidates"] = design["n_candidates"]
         metrics["layers"] = artifact.capture_meta["layers"]
+    if cluster:
+        metrics["cluster"] = cluster_info
+
+    selected = [int(i) for i in metrics.get("selected", [])]
+    if check_l2 and selected:
+        l2 = _run_l2_check(
+            selected,
+            X_fit,
+            y,
+            l1_C,
+            seed,
+            solver=metrics.get("solver_used") or "newton-cd",
+        )
+        l2["l2_top_feature_names"] = [names_fit[int(i)] for i in l2.get("l2_top_indices", [])]
+        metrics["l2"] = l2
+    if correlation and selected:
+        metrics["correlation"] = _run_correlation_check(np.asarray(selected, dtype=int), X_fit)
 
     if stability:
         metrics["stability"] = _run_moe_stability_check(
             artifact,
             l1_C=l1_C,
-            n_features=len(names),
+            n_features=int(X_fit.shape[1]),
             fusion=fusion,
             routing_only=routing_only,
+            cluster=cluster,
             n_runs=stability_runs,
             base_seed=seed,
             n_jobs=stability_n_jobs,
