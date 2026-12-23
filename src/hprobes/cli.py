@@ -1713,6 +1713,14 @@ def _moe_selected_feature_names(payload: dict) -> List[str]:
     return list(payload.get("selected_features") or [])
 
 
+def _format_cluster_summary(cl: dict) -> str:
+    """Format cluster summary, distinguishing raw vs clustered feature counts."""
+    clustered = int(cl.get("n_features_clustered", cl["n_features_raw"]))
+    raw = int(cl["n_features_raw"])
+    feats = f"{clustered} features" if clustered == raw else f"{clustered} of {raw} features"
+    return f"{cl['n_clusters']} groups from {feats} (threshold={cl['correlation_threshold']})"
+
+
 def _random_moe_feature_names(feature_names: List[str], intermediate_dim: int, rng) -> List[str]:
     """Pick random neuron features with the same (layer, expert/shared) slots."""
     from hprobes.moe import parse_moe_feature_name
@@ -2197,10 +2205,7 @@ def cmd_moe_fit(args: argparse.Namespace) -> None:
         )
     if main_metrics.get("cluster"):
         cl = main_metrics["cluster"]
-        print(
-            f"  Cluster:     {cl['n_clusters']} groups from {cl['n_features_raw']} features "
-            f"(threshold={cl['correlation_threshold']})"
-        )
+        print(f"  Cluster:     {_format_cluster_summary(cl)}")
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     json_path = out_path.with_suffix(".json")
@@ -2584,10 +2589,7 @@ def cmd_moe(args: argparse.Namespace) -> None:
         )
     if m.get("cluster"):
         cl = m["cluster"]
-        print(
-            f"  Cluster:     {cl['n_clusters']} groups from {cl['n_features_raw']} features "
-            f"(threshold={cl['correlation_threshold']})"
-        )
+        print(f"  Cluster:     {_format_cluster_summary(cl)}")
 
     if args.n_perm < 1:
         raise SystemExit("hprobes moe: --n-perm must be >= 1")

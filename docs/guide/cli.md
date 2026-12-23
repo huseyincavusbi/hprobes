@@ -253,9 +253,13 @@ parity but do not run in MoE mode; passing one prints a note and the flag is ign
 `--l2`, `--correlation`, and `--cluster` are supported in MoE mode on the MoE design matrix
 (neuron features plus routing columns when `--fusion concat`). `--cluster` selects one
 representative per correlated feature group before L1 (including inside each stability
-replicate) and maps selected names back to the original MoE feature names; `--l2` and
-`--correlation` run on the final fit design and selection. MoE fits use the full design
-matrix (`--validation-split` is recorded for parity but not used to split).
+replicate) and maps selected names back to the original MoE feature names; it clusters the
+full design width up to 8192 columns (the default `concat` design is 5840 columns), and
+larger designs use deterministic uniform subsampling over the full feature range
+(`cluster.n_features_clustered` records the clustered count alongside
+`cluster.n_features_raw`). `--l2` and `--correlation` run on the final fit design and
+selection. MoE fits use the full design matrix (`--validation-split` is recorded for parity
+but not used to split).
 
 `--stability` runs a full-pipeline MoE bootstrap: each replicate resamples samples with
 replacement, rebuilds the two-stage design (per-expert scoring + top-n + global top-k),

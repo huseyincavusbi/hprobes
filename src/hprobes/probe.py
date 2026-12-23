@@ -778,11 +778,17 @@ def _select_cluster_representatives(
     """Hierarchical clustering on correlations, pick one rep per cluster.
 
     Returns (representative_indices, cluster_info) where indices are positions
-    within the top-k feature space.
+    within the top-k feature space. When ``n_features > max_features_for_corr``,
+    clusters a deterministic uniform subsample spanning the full feature index
+    range; ``cluster_info["n_features_clustered"]`` records the clustered count.
     """
+    if max_features_for_corr < 1:
+        raise ValueError(f"max_features_for_corr must be >= 1, got {max_features_for_corr}")
     n_features = X_train.shape[1]
     if n_features <= 1:
         return np.arange(n_features), {
+            "n_features_raw": n_features,
+            "n_features_clustered": n_features,
             "n_clusters": n_features,
             "cluster_sizes": [1] * n_features,
             "method": "cluster",
@@ -791,8 +797,10 @@ def _select_cluster_representatives(
     from scipy.cluster.hierarchy import fcluster, linkage
 
     if n_features > max_features_for_corr:
-        step = n_features // max_features_for_corr
-        idx_sampled = np.arange(0, n_features, step)[:max_features_for_corr]
+        # Cover the full index range evenly. Floor-step subsampling
+        # (arange(0, n, n // cap)[:cap]) truncates the tail for moderate n
+        # (e.g. 5840 -> only even indices up to 3998, dropping 66% of columns).
+        idx_sampled = np.linspace(0, n_features - 1, num=max_features_for_corr, dtype=int)
         X_sub = X_train[:, idx_sampled]
     else:
         X_sub = X_train
@@ -825,6 +833,7 @@ def _select_cluster_representatives(
 
     info = {
         "n_features_raw": n_features,
+        "n_features_clustered": int(len(idx_sampled)),
         "n_clusters": n_clusters,
         "cluster_sizes": cluster_sizes,
         "correlation_threshold": correlation_threshold,
