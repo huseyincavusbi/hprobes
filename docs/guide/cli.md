@@ -149,7 +149,7 @@ hprobes fit \
   --output results/triviaqa_2k
 ```
 
-Supports `--l1-c`, `--top-k`, `--validation-split`, `--seed`, `--solver` (`auto` → `newton-cd`, `liblinear` legacy/paper reproduction, `saga`, `newton-cd`), `--l2`, `--stability`, `--stability-n-jobs`, `--correlation`, `--cluster`, and `--no-predictions`. Writes `<output>.json`, `<output>.safetensors`, and `<output>.predictions.jsonl`. The probe JSON includes a top-level `provenance` record (fit settings, solver, dependency versions, and parent rows provenance summary).
+Supports `--l1-c`, `--top-k`, `--validation-split`, `--seed`, `--solver` (`auto` → `newton-cd`, `liblinear` legacy/paper reproduction, `saga`, `newton-cd`), `--l2`, `--stability`, `--stability-n-jobs`, `--correlation`, `--cluster`, and `--no-predictions`. Dense fits standardize selected feature columns with training-split mean/std before L1 and persist the scaling stats in `<output>.safetensors` so loaded/scoring paths apply the same transform. Writes `<output>.json`, `<output>.safetensors`, and `<output>.predictions.jsonl`. The probe JSON includes a top-level `provenance` record (fit settings, solver, dependency versions, and parent rows provenance summary).
 
 > **Legacy liblinear reproductions.** `--solver liblinear` is kept for reproducing published liblinear-era probes; scikit-learn removed liblinear in 1.12, so pin `scikit-learn<1.12` plus the matching hprobes commit/release in a dedicated environment. On versions without liblinear, explicit `--solver liblinear` fails with a migration message; old saved liblinear probes still load and score from stored coefficients.
 

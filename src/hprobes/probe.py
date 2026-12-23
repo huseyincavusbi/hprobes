@@ -1073,6 +1073,32 @@ class HProbes:
         self._X_val, self._y_val = np.array([]), np.array([])
         print("[hprobes] Single-class training data — no H-Neurons found.")
 
+    def _standardize_dense_features(
+        self, X_train: np.ndarray, X_val: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Standardize dense features using training-column mean/std.
+
+        Persists ``_col_mean`` / ``_col_std`` on the probe so save/load and
+        scoring apply the same transform. Near-zero-variance columns get unit
+        std to avoid amplifying numerical noise or dividing by zero.
+        """
+        dtype = X_train.dtype if np.issubdtype(X_train.dtype, np.floating) else np.float32
+        X_train = np.asarray(X_train, dtype=dtype)
+        X_val = np.asarray(X_val, dtype=dtype)
+        if X_train.shape[1] == 0:
+            self._col_mean = np.zeros(0, dtype=dtype)
+            self._col_std = np.ones(0, dtype=dtype)
+            return X_train, X_val
+        mean = np.mean(X_train, axis=0, dtype=np.float64).astype(dtype, copy=False)
+        std = np.std(X_train, axis=0, dtype=np.float64)
+        std = np.where(std < 1e-8, 1.0, std).astype(dtype, copy=False)
+        self._col_mean = mean
+        self._col_std = std
+        denom = std + np.asarray(1e-8, dtype=dtype)
+        X_train_norm = ((X_train - mean) / denom).astype(dtype, copy=False)
+        X_val_norm = ((X_val - mean) / denom).astype(dtype, copy=False)
+        return X_train_norm, X_val_norm
+
     def _apply_l1_result(self, clf, solver_used, X_train, y_train) -> None:
         """Derive H-Neurons and run optional diagnostics from a fitted L1 clf."""
         self._clf = clf
@@ -1151,6 +1177,8 @@ class HProbes:
         self._correlation_results_ = None
         self._cluster_info_ = None
         self._top_k_reason = None
+        self._col_mean = None
+        self._col_std = None
         self._val_response_samples = []
         self._val_is_answer = None
 
@@ -1272,6 +1300,10 @@ class HProbes:
             self._top_k_cluster_reps = self._top_k_idx[cluster_reps]
             self._top_k_idx_original = self._top_k_idx.copy()
             self._top_k_idx = self._top_k_cluster_reps
+
+        X_train, X_val = self._standardize_dense_features(X_train, X_val)
+        self._X_train_cache = X_train
+        self._X_val = X_val
 
         _warn_if_memory_heavy(
             X_train.shape[0],
@@ -1572,6 +1604,8 @@ class HProbes:
         validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
         self._rows_source = _rows_source_info(artifact)
+        self._col_mean = None
+        self._col_std = None
         if artifact.meta.get("quantization") is not None:
             self._quantization = copy.deepcopy(artifact.meta["quantization"])
         valid_prompts = artifact.prompts
@@ -1687,6 +1721,9 @@ class HProbes:
         if n_classes < 2:
             self._mark_single_class()
             return self
+        X_train, X_val = self._standardize_dense_features(X_train, X_val)
+        self._X_train_cache = X_train
+        self._X_val = X_val
         clf, solver_used = _fit_logistic(
             X_train,
             y_train,
@@ -2131,6 +2168,8 @@ class HProbes:
         validate_fit_metadata(artifact)
         self._ensure_layout_from_artifact(artifact)
         self._rows_source = _rows_source_info(artifact)
+        self._col_mean = None
+        self._col_std = None
         if artifact.meta.get("quantization") is not None:
             self._quantization = copy.deepcopy(artifact.meta["quantization"])
         valid_prompts = artifact.prompts
@@ -2247,6 +2286,9 @@ class HProbes:
         if n_classes < 2:
             self._mark_single_class()
             return self
+        X_train, X_val = self._standardize_dense_features(X_train, X_val)
+        self._X_train_cache = X_train
+        self._X_val = X_val
         clf, solver_used = _fit_logistic(
             X_train,
             y_train,
