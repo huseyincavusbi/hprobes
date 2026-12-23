@@ -518,7 +518,7 @@ class TestMoeCommand:
         cli.main()
 
         out_text = capsys.readouterr().out
-        assert "--l2 (dense-only; ignored in MoE mode)" in out_text
+        assert "--l2 (dense-only; ignored in MoE mode)" not in out_text
 
         data = json.loads(out.with_suffix(".json").read_text())
         assert data["mode"] == "moe"
@@ -527,6 +527,7 @@ class TestMoeCommand:
         assert data["config"]["layers"] == [0]
         assert data["config"]["routing_baseline"] is False
         assert data["config"]["fusion"] == "neuron"
+        assert data["config"]["l2"] is True
         assert data["moe"]["n_samples"] == 2
         assert data["routing_analysis"]["n_samples"] == 2
         assert "cett_cross_check" in data["routing_analysis"]
@@ -592,6 +593,66 @@ class TestMoeCommand:
         assert stability["n_runs"] == 5
         assert len(stability["per_run_feature_sets"]) == 5
         assert stability["n_features"] == len(data["moe"]["feature_names"])
+
+    def test_cmd_moe_diagnostics_flags_run(self, monkeypatch, tmp_path):
+        import sys
+
+        import _fake_moe
+        from hprobes import cli
+        from test_probe import TOK
+
+        model = _fake_moe._FakeMoEModel()
+        samples = [
+            {"question": f"Q{i}?", "options": ["aa", "bb"], "answer": i % 2} for i in range(24)
+        ]
+        monkeypatch.setattr(cli, "load_samples", lambda data, n: samples)
+        monkeypatch.setattr(cli, "_load_model", lambda args: (TOK, model))
+
+        out = tmp_path / "moe_diag_run"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "hprobes",
+                "moe",
+                "--model",
+                "fake/moe",
+                "--data",
+                "fake.jsonl",
+                "--samples",
+                "24",
+                "--layers",
+                "0",
+                "--per-expert-top-n",
+                "2",
+                "--min-active",
+                "1",
+                "--top-k",
+                "4",
+                "--l1-c",
+                "100.0",
+                "--no-routing-baseline",
+                "--fusion",
+                "neuron",
+                "--l2",
+                "--correlation",
+                "--cluster",
+                "--output",
+                str(out),
+            ],
+        )
+        cli.main()
+
+        data = json.loads(out.with_suffix(".json").read_text())
+        assert data["config"]["l2"] is True
+        assert data["config"]["correlation"] is True
+        assert data["config"]["cluster"] is True
+        assert "cluster" in data
+        assert data["cluster"]["n_features_raw"] == 4  # fusion=neuron: top-k 4 neuron features
+        # fake model selects zero features: matching dense semantics, L2 and
+        # correlation diagnostics are only emitted when at least one features is selected
+        assert data["moe"]["n_selected"] == 0
+        assert "l2" not in data and "correlation" not in data
 
 
 class TestSteerCommand:

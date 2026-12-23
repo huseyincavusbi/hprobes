@@ -206,6 +206,28 @@ def test_moe_cli_parses_staged_commands(monkeypatch):
     cli.main()
     assert captured["features"] == "f"
     captured.clear()
+    monkeypatch.setattr(cli, "cmd_moe_fit", lambda args: captured.update(vars(args)))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hprobes",
+            "moe-fit",
+            "--features",
+            "f",
+            "--output",
+            "o",
+            "--l2",
+            "--correlation",
+            "--cluster",
+        ],
+    )
+    cli.main()
+    assert captured["features"] == "f"
+    assert captured["check_l2"] is True
+    assert captured["correlation"] is True
+    assert captured["cluster"] is True
+    captured.clear()
     monkeypatch.setattr(cli, "cmd_moe_validate", lambda args: captured.update(vars(args)))
     monkeypatch.setattr(
         sys,
@@ -287,14 +309,24 @@ def test_moe_staged_cli_mcq_end_to_end(monkeypatch, tmp_path):
             "8",
             "--min-active",
             "1",
+            "--l2",
+            "--correlation",
+            "--cluster",
             "--no-routing-baseline",
         ],
     )
     cli.main()
     probe_doc = json.loads((tmp_path / "probe" / "moe_probe.json").read_text())
     assert probe_doc["config"]["solver_used"] == "newton-cd"
+    assert probe_doc["config"]["l2"] is True
+    assert probe_doc["config"]["correlation"] is True
+    assert probe_doc["config"]["cluster"] is True
     assert probe_doc["provenance"]["role"] == "fit"
+    assert probe_doc["provenance"]["config"]["l2"] is True
+    assert probe_doc["provenance"]["config"]["correlation"] is True
+    assert probe_doc["provenance"]["config"]["cluster"] is True
     assert probe_doc["selected_features"]
+    assert "l2" in probe_doc and "correlation" in probe_doc and "cluster" in probe_doc
 
     monkeypatch.setattr(
         sys,
