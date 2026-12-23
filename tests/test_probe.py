@@ -356,6 +356,21 @@ class TestSaveLoadTransfer:
             assert "auroc" in result
             assert "balanced_accuracy" in result
 
+    def test_save_handles_non_contiguous_cached_arrays(self):
+        from copy import copy
+
+        probe = copy(_PROBE)
+        probe._X_train_cache = np.asfortranarray(_PROBE._X_train_cache)
+        probe._X_val = np.asfortranarray(_PROBE._X_val)
+        assert not probe._X_train_cache.flags["C_CONTIGUOUS"]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = str(Path(tmp) / "probe")
+            probe.save(base)
+            assert Path(base).with_suffix(".safetensors").exists()
+            loaded = HProbes.load(base, MODEL, TOK)
+            np.testing.assert_array_equal(loaded._X_train_cache, probe._X_train_cache)
+            np.testing.assert_array_equal(loaded._X_val, probe._X_val)
+
 
 class TestThreshold:
     def test_default_before_score(self):

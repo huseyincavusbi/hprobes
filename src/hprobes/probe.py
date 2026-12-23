@@ -3664,25 +3664,28 @@ class HProbes:
                     fh.write(json.dumps(record, cls=_NumpyEncoder) + "\n")
 
         # Save classifier state for transfer experiments
+        def _save_tensor(value):
+            return torch.as_tensor(np.ascontiguousarray(value))
+
         tensors = {}
         if hasattr(self._clf, "coef_"):
-            tensors["clf_coef"] = torch.tensor(self._clf.coef_)
+            tensors["clf_coef"] = _save_tensor(self._clf.coef_)
         if hasattr(self._clf, "intercept_"):
-            tensors["clf_intercept"] = torch.tensor(self._clf.intercept_)
+            tensors["clf_intercept"] = _save_tensor(self._clf.intercept_)
         if self._top_k_idx is not None:
-            tensors["top_k_idx"] = torch.tensor(self._top_k_idx)
+            tensors["top_k_idx"] = _save_tensor(self._top_k_idx)
         if self._col_mean is not None:
-            tensors["col_mean"] = torch.tensor(self._col_mean)
+            tensors["col_mean"] = _save_tensor(self._col_mean)
         if self._col_std is not None:
-            tensors["col_std"] = torch.tensor(self._col_std)
+            tensors["col_std"] = _save_tensor(self._col_std)
         if self._X_train_cache is not None:
-            tensors["X_train"] = torch.tensor(self._X_train_cache)
+            tensors["X_train"] = _save_tensor(self._X_train_cache)
         if self._y_train_cache is not None:
-            tensors["y_train"] = torch.tensor(self._y_train_cache)
+            tensors["y_train"] = _save_tensor(self._y_train_cache)
         if self._X_val is not None and len(self._X_val) > 0:
-            tensors["X_val"] = torch.tensor(self._X_val)
+            tensors["X_val"] = _save_tensor(self._X_val)
         if self._y_val is not None and len(self._y_val) > 0:
-            tensors["y_val"] = torch.tensor(self._y_val)
+            tensors["y_val"] = _save_tensor(self._y_val)
 
         sf_path = base.with_name(base.name + ".safetensors")
         save_file(tensors, sf_path)
