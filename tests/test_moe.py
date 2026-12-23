@@ -726,6 +726,9 @@ class TestMoEProbeFit:
             solver="auto",
         )
         assert out["cluster"]["n_features_raw"] == len(base_names)
+        assert out["cluster"]["n_features_clustered"] == len(base_names)
+        assert sum(out["cluster"]["cluster_sizes"]) == len(base_names)
+        assert len(out["feature_names"]) == out["cluster"]["n_clusters"]
         assert all(name in set(base_names) for name in out["feature_names"])
         assert out["selected"], "planted signal should select at least one feature"
         assert all(0 <= int(i) < len(out["feature_names"]) for i in out["selected"])
@@ -763,9 +766,40 @@ class TestMoEProbeFit:
         _, base_names, _ = _moe_design_matrix(art4, fusion="concat")
         out = fit_moe_probe(art4, l1_C=1.0, seed=42, check_l2=True, correlation=True, cluster=True)
         assert out["cluster"]["n_features_raw"] == len(base_names)
+        assert out["cluster"]["n_features_clustered"] == len(base_names)
+        assert sum(out["cluster"]["cluster_sizes"]) == len(base_names)
         assert np.isfinite(out["cluster"]["n_clusters"])
         assert all(name in set(base_names) for name in out["feature_names"])
         assert "l2" in out and "correlation" in out
+
+    def test_moe_cluster_uses_full_design_width(self):
+        from hprobes.moe import _select_moe_cluster_representatives
+
+        X = np.zeros((6, 5840), dtype=np.float32)
+        reps, info = _select_moe_cluster_representatives(X)
+        assert info["n_features_raw"] == 5840
+        assert info["n_features_clustered"] == 5840
+        assert len(reps) == 5840
+        assert int(reps.min()) == 0
+        assert int(reps.max()) == 5839
+        assert sum(info["cluster_sizes"]) == 5840
+        assert np.any(reps % 2 == 1)
+        assert np.any(reps >= 4000)
+
+    def test_moe_cluster_safety_cap_uses_uniform_full_range_sampling(self, monkeypatch):
+        import hprobes.moe as moe
+        from hprobes.moe import _moe_design_matrix, fit_moe_probe
+
+        art = self._artifact()
+        _, base_names, _ = _moe_design_matrix(art, fusion="concat")
+        monkeypatch.setattr(moe, "_MOE_CLUSTER_MAX_FEATURES", 3)
+        out = fit_moe_probe(art, l1_C=1.0, seed=42, cluster=True)
+        cl = out["cluster"]
+        assert cl["n_features_raw"] == len(base_names) == 6
+        assert cl["n_features_clustered"] == 3
+        assert sum(cl["cluster_sizes"]) == 3
+        assert len(out["feature_names"]) == cl["n_clusters"] <= 3
+        assert all(name in set(base_names) for name in out["feature_names"])
 
     def test_top_k_zero_keeps_all_candidates(self):
         from hprobes.moe import _design_from_features

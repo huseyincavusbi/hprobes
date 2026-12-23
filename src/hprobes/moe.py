@@ -42,6 +42,11 @@ GATE_APPLIED_INSIDE = {"olmoe"}
 #   expected     -- sum(|x| * gate) / n_samples: gate-weighted expected contribution
 _MOE_SCORES = ("variance", "mean_abs", "conditional", "expected")
 
+# MoE --cluster clusters the full design matrix while it fits this budget.
+# Default fusion=concat design is top_k 2000 + 30*128 routing = 5840 columns.
+# Larger designs fall back to uniform full-range subsampling (see probe.py).
+_MOE_CLUSTER_MAX_FEATURES = 8192
+
 
 @dataclass
 class MoESketch:
@@ -1043,6 +1048,18 @@ def _subset_moe_features(artifact: "_MoEFeatures", idx: np.ndarray) -> "_MoEFeat
     )
 
 
+def _select_moe_cluster_representatives(
+    X: np.ndarray,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Cluster the MoE design matrix, using its full width up to the safety cap."""
+    from .probe import _select_cluster_representatives
+
+    if X.shape[1] <= 1:
+        return _select_cluster_representatives(X)
+    cap = min(int(X.shape[1]), _MOE_CLUSTER_MAX_FEATURES)
+    return _select_cluster_representatives(X, max_features_for_corr=cap)
+
+
 def _fit_selected_moe_features(
     artifact: "_MoEFeatures",
     l1_C: float,
@@ -1057,7 +1074,6 @@ def _fit_selected_moe_features(
         _fit_logistic,
         _require_solver_available,
         _resolve_solver,
-        _select_cluster_representatives,
     )
 
     y = np.asarray(artifact.labels)
@@ -1070,7 +1086,7 @@ def _fit_selected_moe_features(
     if X.shape[1] == 0:
         return set()
     if cluster:
-        reps, _ = _select_cluster_representatives(X)
+        reps, _ = _select_moe_cluster_representatives(X)
         X = X[:, reps]
         names = [names[int(i)] for i in reps]
         if X.shape[1] == 0:
@@ -1230,10 +1246,11 @@ def fit_moe_probe(
     ``check_l2``, ``correlation``, and ``cluster`` mirror the dense probe
     diagnostics on the MoE design matrix. ``cluster`` selects one
     representative per correlated feature group before L1 (and is applied
-    inside each stability replicate too); ``l2`` and ``correlation`` run on
-    the final L1 design/selection. Note ``validation_split`` is recorded for
-    parity but MoE fits use the full design matrix, so diagnostics operate on
-    the same matrix as the fit.
+    inside each stability replicate too) using the full design width up to
+    ``_MOE_CLUSTER_MAX_FEATURES`` (the default concat design is 5840 columns);
+    ``l2`` and ``correlation`` run on the final L1 design/selection. Note
+    ``validation_split`` is recorded for parity but MoE fits use the full
+    design matrix, so diagnostics operate on the same matrix as the fit.
 
     ``top_k=0`` in ``capture_meta`` keeps **all** candidates (no global cap),
     matching the dense path's "0 = all features" convention.
@@ -1241,7 +1258,6 @@ def fit_moe_probe(
     from .probe import (
         _run_correlation_check,
         _run_l2_check,
-        _select_cluster_representatives,
     )
 
     y = np.asarray(artifact.labels)
@@ -1250,7 +1266,7 @@ def fit_moe_probe(
     names_fit = names
     cluster_info = None
     if cluster:
-        reps, cluster_info = _select_cluster_representatives(X)
+        reps, cluster_info = _select_moe_cluster_representatives(X)
         X_fit = X[:, reps]
         names_fit = [names[int(i)] for i in reps]
 
