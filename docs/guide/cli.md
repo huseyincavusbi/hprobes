@@ -233,6 +233,9 @@ hprobes moe \
 | `--normalize-write` | off | Divide features by the layer's total FFN write norm at the decision token, mirroring dense CETT |
 | `--stability` | off | Full-pipeline bootstrap: resample samples, rebuild the MoE design, refit L1, report named-feature stability |
 | `--stability-n-jobs` | legacy heuristic | Bootstrap concurrency: int, `auto`, or omit for the legacy heuristic |
+| `--l2` | off | L2 regression alongside L1 to check collinearity on the MoE design matrix |
+| `--correlation` | off | Max feature-feature correlation for each selected MoE H-Neuron |
+| `--cluster` | off | Hierarchical clustering to pick one representative per correlated feature group before L1 (changes the MoE design matrix; also applied per stability replicate) |
 | `--routing-analysis` | off | After fitting: routing-vs-correctness analysis — per-layer usage deltas with permutation nulls, gate entropy, routing churn, and the CETT × routing cross-check (one extra forward per sample) |
 | `--n-perm` | `200` | Permutations for the `--routing-analysis` nulls |
 | `--counterfactual` | off | After fitting: counterfactual routing — matched-donor rescue/corruption, frequency-matched random control, self-swap no-op gate (many extra forwards; bound the sweep with `--doses`) |
@@ -244,9 +247,15 @@ hprobes moe \
 | `--readout` | `logits` | `fit_moe` labels from the decision-token logits; any other value is rejected |
 | `--no-predictions` | off (predictions are written) | Skip the per-sample predictions sidecar |
 
-Dense-only validation options (`--alphas`, `--l2`, `--correlation`,
-`--cluster`, `--random-baseline`) are accepted for CLI parity but do not run in MoE mode;
-passing one prints a note and the flag is ignored.
+Dense-only validation options (`--alphas`, `--random-baseline`) are accepted for CLI
+parity but do not run in MoE mode; passing one prints a note and the flag is ignored.
+
+`--l2`, `--correlation`, and `--cluster` are supported in MoE mode on the MoE design matrix
+(neuron features plus routing columns when `--fusion concat`). `--cluster` selects one
+representative per correlated feature group before L1 (including inside each stability
+replicate) and maps selected names back to the original MoE feature names; `--l2` and
+`--correlation` run on the final fit design and selection. MoE fits use the full design
+matrix (`--validation-split` is recorded for parity but not used to split).
 
 `--stability` runs a full-pipeline MoE bootstrap: each replicate resamples samples with
 replacement, rebuilds the two-stage design (per-expert scoring + top-n + global top-k),
@@ -309,8 +318,8 @@ hprobes moe-validate --probe results/gemma4_26b_bioasq \
   records `solver_used`; `moe-validate` adds `causal_validation` and
   `validation_provenance` to the probe JSON.
 - `moe-fit` supports `--score`, `--per-expert-top-n`, `--top-k`, `--min-active`,
-  `--normalize-write`, `--fusion`, `--stability`, `--stability-n-jobs`, and the
-  standard `--solver` choices (`auto` → `newton-cd`).
+  `--normalize-write`, `--fusion`, `--stability`, `--stability-n-jobs`, `--l2`,
+  `--correlation`, `--cluster`, and the standard `--solver` choices (`auto` → `newton-cd`).
 - Causal validation scales selected routed/shared neuron features only while
   their expert is active; routing-only columns are skipped and random controls
   match layer/expert slots. Open-ended mode uses saved samples and generation
