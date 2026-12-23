@@ -649,6 +649,8 @@ class TestMoeCommand:
         assert data["config"]["cluster"] is True
         assert "cluster" in data
         assert data["cluster"]["n_features_raw"] == 4  # fusion=neuron: top-k 4 neuron features
+        assert data["cluster"]["n_features_clustered"] == 4
+        assert sum(data["cluster"]["cluster_sizes"]) == 4
         # fake model selects zero features: matching dense semantics, L2 and
         # correlation diagnostics are only emitted when at least one features is selected
         assert data["moe"]["n_selected"] == 0

@@ -184,6 +184,8 @@ class TestClusterSelection:
         X = rng.randn(100, 5)
         reps, info = _select_cluster_representatives(X)
         assert info["n_clusters"] == 5
+        assert info["n_features_raw"] == 5
+        assert info["n_features_clustered"] == 5
         assert len(reps) == 5
         assert info["method"] == "cluster"
 
@@ -206,4 +208,22 @@ class TestClusterSelection:
         X = np.random.randn(50, 1)
         reps, info = _select_cluster_representatives(X)
         assert info["n_clusters"] == 1
+        assert info["n_features_raw"] == 1
+        assert info["n_features_clustered"] == 1
         assert len(reps) == 1
+
+    def test_capped_sampling_covers_full_feature_range(self):
+        from hprobes.probe import _select_cluster_representatives
+
+        for n_features in (2001, 3000, 5840):
+            X = np.zeros((6, n_features), dtype=np.float32)
+            reps, info = _select_cluster_representatives(X, max_features_for_corr=2000)
+            assert info["n_features_raw"] == n_features
+            assert info["n_features_clustered"] == 2000
+            assert len(reps) == 2000
+            assert int(reps.min()) == 0
+            assert int(reps.max()) == n_features - 1
+            assert sum(info["cluster_sizes"]) == 2000
+            assert np.any(reps % 2 == 1)
+            if n_features > 4000:
+                assert np.any(reps >= 4000)
