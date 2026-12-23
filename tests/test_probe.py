@@ -198,6 +198,51 @@ class TestPredictLetter:
         assert _PROBE._predict_letter(logits, letters=["A", "B", "C"]) == "C"
 
 
+class TestDenseReadoutOptionRestriction:
+    class _SpacePrefixedTokenizer(_Tokenizer):
+        def encode(self, text, add_special_tokens=False):
+            if len(text) == 2 and text.startswith(" "):
+                return [70 + ord(text[1]) - ord("A")]
+            return [ord(c) for c in text]
+
+    def test_predict_letter_ignores_out_of_option_high_logit(self):
+        probe = HProbes(MODEL, self._SpacePrefixedTokenizer())
+        probe._letter_ids = probe._get_letter_ids(space_prefixed=True)
+        assert probe._letter_ids["A"] == 70
+        assert probe._letter_ids["H"] == 77
+        logits = torch.zeros(_V)
+        logits[probe._letter_ids["H"]] = 100.0
+        logits[probe._letter_ids["C"]] = 2.0
+        assert probe._predict_letter(logits, letters=["A", "B", "C", "D"]) == "C"
+        assert probe._predict_letter(logits) == "H"
+
+    @pytest.mark.parametrize("batch_size", [1, 4])
+    def test_extraction_uses_space_prefixed_ids_and_option_letters(self, monkeypatch, batch_size):
+        probe = HProbes(
+            MODEL,
+            self._SpacePrefixedTokenizer(),
+            batch_size=batch_size,
+            readout="logits",
+        )
+        calls = []
+        original = probe._predict_letter
+
+        def wrapped(logits, letters=None):
+            calls.append(letters)
+            return original(logits, letters=letters)
+
+        monkeypatch.setattr(probe, "_predict_letter", wrapped)
+        art = probe.extract_features(SAMPLES, options_key="options", answer_key="answer")
+        assert calls and all(letters == ["A", "B", "C", "D"] for letters in calls)
+        assert probe._letter_ids == probe._get_letter_ids(space_prefixed=True)
+        assert all(p["predicted"] in "ABCD" for p in art.per_sample)
+        for p in art.per_sample:
+            assert p["logits_letter"] in "ABCD"
+            assert set(p["letter_logits"]) == set("ABCD")
+            best = max(p["letter_logits"], key=p["letter_logits"].get)
+            assert p["logits_letter"] == best
+
+
 class TestMoeFullEncoding:
     def test_uses_answer_cue_and_last_token(self, monkeypatch):
         seen = {}

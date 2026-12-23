@@ -1451,7 +1451,7 @@ class HProbes:
         self._layers = available_layers(self.model)[:: self.layer_stride]
         self._col_norms = precompute_col_norms(self.model, self._layers)
         self._set_feature_layout()
-        self._letter_ids = self._get_letter_ids()
+        self._letter_ids = self._get_letter_ids(space_prefixed=True)
 
         print(f"[hprobes] Layers: {len(self._layers)}  |  Features: {self._n_features:,}")
 
@@ -3873,7 +3873,7 @@ class HProbes:
         probe._set_feature_layout()
         total = probe._n_features if probe._n_features > 0 else 1
         probe.neuron_ratio_ = (probe.n_neurons_ / total) * 1000
-        probe._letter_ids = probe._get_letter_ids()
+        probe._letter_ids = probe._get_letter_ids(space_prefixed=True)
         probe._open_answer = config.get("open_answer")
         probe._answer_key = config.get("answer_key", probe._answer_key)
         probe._use_chat_template = bool(config.get("use_chat_template", False))
@@ -3940,7 +3940,7 @@ class HProbes:
             orig_padding_side = self.tokenizer.padding_side
             self.tokenizer.padding_side = "right"
 
-        batch_buf: list = []  # list of (prompt, gt)
+        batch_buf: list = []  # list of (prompt, gt, sample)
 
         def _flush(buf):
             nonlocal skipped
@@ -3985,10 +3985,12 @@ class HProbes:
                 logging.warning(f"Error: {e}")
                 skipped += len(buf)
                 return
-            for i, (prompt, gt) in enumerate(buf):
+            for i, (prompt, gt, sample) in enumerate(buf):
                 try:
                     cett_vec = cett_matrix[i].numpy()
-                    pred = self._predict_letter(logits_matrix[i])
+                    pred = self._predict_letter(
+                        logits_matrix[i], letters=self._option_letters(sample, options_key)
+                    )
                     label = 1 if pred != gt else 0
                     X.append(cett_vec)
                     y.append(label)
@@ -4005,7 +4007,7 @@ class HProbes:
             prompt = self._build_prompt(
                 sample, question_key, options_key, prompt_fn, self._answer_cue
             )
-            batch_buf.append((prompt, gt))
+            batch_buf.append((prompt, gt, sample))
             if self.batch_size > 1 and len(batch_buf) >= self.batch_size:
                 _flush(batch_buf)
                 batch_buf = []
@@ -4710,15 +4712,23 @@ class HProbes:
             candidates = self._letter_ids
         return max(candidates.items(), key=lambda kv: logits[kv[1]].item())[0]
 
-    def _consistency_predict(self, tokens: Dict[str, torch.Tensor], n: int) -> Optional[str]:
+    def _consistency_predict(
+        self,
+        tokens: Dict[str, torch.Tensor],
+        n: int,
+        letters: Optional[List[str]] = None,
+    ) -> Optional[str]:
         """Sample n predictions from the letter distribution and return the agreed letter.
 
-        Runs a single forward pass, restricts logits to MCQ letter tokens, then
-        draws n samples with temperature=1.0. Returns the agreed letter if all n
-        samples match, else None (inconsistent → skip the sample).
+        Runs a single forward pass, restricts logits to MCQ letter tokens (or the
+        sample's option letters), then draws n samples with temperature=1.0.
+        Returns the agreed letter if all n samples match, else None.
         """
-        letters = list(self._letter_ids.keys())
-        token_ids = torch.tensor(list(self._letter_ids.values()))
+        candidates = {k: v for k, v in self._letter_ids.items() if letters is None or k in letters}
+        if not candidates:
+            candidates = self._letter_ids
+        letters = list(candidates.keys())
+        token_ids = torch.tensor([candidates[k] for k in letters])
 
         with torch.inference_mode():
             out = self.model(**tokens)
@@ -4854,7 +4864,8 @@ class HProbes:
                 return
 
             for i, (sample, gt, prompt) in enumerate(buf):
-                logits_letter = self._predict_letter(logits_matrix[i])
+                option_letters = self._option_letters(sample, options_key)
+                logits_letter = self._predict_letter(logits_matrix[i], letters=option_letters)
                 generated, generated_letter = None, None
                 if self.readout in ("generate", "both"):
                     generated_letter, generated = self._generate_letter(prompt, sample, options_key)
@@ -4918,7 +4929,11 @@ class HProbes:
             generated, generated_letter = None, None
 
             if self.n_consistency > 1:
-                pred = self._consistency_predict(tokens, self.n_consistency)
+                pred = self._consistency_predict(
+                    tokens,
+                    self.n_consistency,
+                    letters=self._option_letters(sample, options_key),
+                )
                 if pred is None:
                     skipped += 1
                     continue
@@ -4942,7 +4957,9 @@ class HProbes:
                     logging.warning(f"Error: {e}")
                     skipped += 1
                     continue
-                logits_letter = self._predict_letter(logits)
+                logits_letter = self._predict_letter(
+                    logits, letters=self._option_letters(sample, options_key)
+                )
                 letter_logits = self._letter_logits_for(logits, sample, options_key)
                 pred = logits_letter
 
