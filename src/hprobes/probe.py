@@ -719,53 +719,88 @@ def _run_stability_check(
 def _run_correlation_check(
     l1_selected_idxs: np.ndarray,
     X_train: np.ndarray,
+    chunk_size: int = 16384,
 ) -> Dict[str, Any]:
     """Correlation analysis: for each H-Neuron, compute max |r| with all other features.
 
     High correlation means the neuron is one of many encoding the same pattern
     (collinearity). Low correlation means it carries unique signal.
+
+    Feature columns are processed in bounded chunks with BLAS matrix products,
+    so full dense matrices (millions of features) do not require a Python loop
+    per feature or a materialized ``n_selected x n_features`` correlation matrix.
     """
-    n_features = X_train.shape[1]
-    max_corrs = []
-    high_corrs = 0
+    if (
+        isinstance(chunk_size, bool)
+        or not isinstance(chunk_size, (int, np.integer))
+        or chunk_size < 1
+    ):
+        raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}")
 
-    for idx in l1_selected_idxs:
-        hn_acts = X_train[:, int(idx)]
-        hn_std = float(np.std(hn_acts))
-        if hn_std < 1e-8:
-            max_corrs.append(0.0)
-            continue
+    n_samples, n_features = X_train.shape
+    selected = np.asarray(l1_selected_idxs, dtype=np.intp)
+    n_selected = len(selected)
+    if n_selected == 0:
+        return {
+            "max_correlations": [],
+            "n_neurons": 0,
+            "n_high_correlation": 0,
+            "interpretation": (
+                "All H-Neurons have low max correlation — genuinely unique features"
+            ),
+        }
 
-        hn_centered = hn_acts - hn_acts.mean()
-        hn_norm = float(np.sqrt(np.dot(hn_centered, hn_centered)))
+    best = np.zeros(n_selected, dtype=np.float64)
+    if n_samples > 0:
+        # Selected vectors are small (S x N); only one N x chunk_size feature
+        # block is copied at a time.
+        sel = np.asarray(X_train[:, selected], dtype=np.float64)
+        sel_centered = sel - sel.mean(axis=0)
+        sel_ss = np.einsum("ij,ij->j", sel_centered, sel_centered)
+        sel_norm = np.sqrt(sel_ss)
+        sel_valid = np.sqrt(sel_ss / n_samples) >= 1e-8
 
-        best = 0.0
-        for j in range(n_features):
-            if j == idx:
+        for start in range(0, n_features, chunk_size):
+            end = min(start + int(chunk_size), n_features)
+            chunk = np.ascontiguousarray(X_train[:, start:end], dtype=np.float64)
+            chunk -= chunk.mean(axis=0)
+            col_ss = np.einsum("ij,ij->j", chunk, chunk)
+            valid_cols = np.flatnonzero(np.sqrt(col_ss / n_samples) >= 1e-8)
+            if valid_cols.size == 0:
                 continue
-            col = X_train[:, j]
-            col_std = float(np.std(col))
-            if col_std < 1e-8:
-                continue
-            col_centered = col - col.mean()
-            col_norm = float(np.sqrt(np.dot(col_centered, col_centered)))
-            r = float(np.dot(hn_centered, col_centered) / (hn_norm * col_norm + 1e-10))
-            r_abs = abs(r)
-            if r_abs > best:
-                best = r_abs
 
-        max_corrs.append(round(best, 4))
-        if best > 0.7:
-            high_corrs += 1
+            chunk_valid = chunk if valid_cols.size == chunk.shape[1] else chunk[:, valid_cols]
+            dots = sel_centered.T @ chunk_valid
+            denom = sel_norm[:, None] * np.sqrt(col_ss[valid_cols])[None, :] + 1e-10
+            dots /= denom
+            np.abs(dots, out=dots)
+            r_abs = dots
 
+            # Never count a selected feature's correlation with itself.
+            in_chunk = (selected >= start) & (selected < end)
+            if np.any(in_chunk):
+                rows = np.flatnonzero(in_chunk)
+                local_cols = selected[rows] - start
+                pos = np.searchsorted(valid_cols, local_cols)
+                pos_clipped = np.minimum(pos, valid_cols.size - 1)
+                keep = valid_cols[pos_clipped] == local_cols
+                if np.any(keep):
+                    r_abs[rows[keep], pos[keep]] = 0.0
+
+            best = np.maximum(best, r_abs.max(axis=1))
+
+        best = np.where(sel_valid, best, 0.0)
+
+    max_corrs = [round(float(x), 4) for x in best]
+    high_corrs = int(np.count_nonzero(best > 0.7))
     return {
         "max_correlations": max_corrs,
-        "n_neurons": len(l1_selected_idxs),
+        "n_neurons": n_selected,
         "n_high_correlation": high_corrs,
         "interpretation": (
             "All H-Neurons have low max correlation — genuinely unique features"
             if high_corrs == 0
-            else f"{high_corrs}/{len(l1_selected_idxs)} H-Neurons have high max correlation — from correlated clusters"
+            else f"{high_corrs}/{n_selected} H-Neurons have high max correlation — from correlated clusters"
         ),
     }
 
