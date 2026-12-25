@@ -4,7 +4,7 @@ Split probe fitting into extraction (expensive forwards, run once) and
 selection+fitting (cheap, run per variant). :class:`CETTRows` is the
 immutable handoff: full unfiltered per-row features plus the Welford
 summary stats, so downstream variance pre-selection reproduces the inline
-path exactly. Selection (variance top-k, structural priors, clustering)
+path exactly. Selection (variance top-k, structural priors)
 always stays downstream of the artifact.
 """
 

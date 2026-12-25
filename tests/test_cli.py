@@ -636,7 +636,6 @@ class TestMoeCommand:
                 "neuron",
                 "--l2",
                 "--correlation",
-                "--cluster",
                 "--output",
                 str(out),
             ],
@@ -646,11 +645,8 @@ class TestMoeCommand:
         data = json.loads(out.with_suffix(".json").read_text())
         assert data["config"]["l2"] is True
         assert data["config"]["correlation"] is True
-        assert data["config"]["cluster"] is True
-        assert "cluster" in data
-        assert data["cluster"]["n_features_raw"] == 4  # fusion=neuron: top-k 4 neuron features
-        assert data["cluster"]["n_features_clustered"] == 4
-        assert sum(data["cluster"]["cluster_sizes"]) == 4
+        assert "cluster" not in data["config"]
+        assert "cluster" not in data
         # fake model selects zero features: matching dense semantics, L2 and
         # correlation diagnostics are only emitted when at least one features is selected
         assert data["moe"]["n_selected"] == 0
@@ -1181,7 +1177,6 @@ class TestStageCommands:
             stability=True,
             stability_n_jobs=1,
             correlation=True,
-            cluster=False,
         )
         cli.cmd_fit(args)
         captured = capsys.readouterr().out
@@ -1257,7 +1252,6 @@ class TestStageCommands:
             stability=False,
             stability_n_jobs=None,
             correlation=False,
-            cluster=False,
         )
         with pytest.raises(ValueError, match="n_features"):
             cli.cmd_fit(args)
@@ -1546,7 +1540,6 @@ class TestGridCLI:
             stability=False,
             stability_n_jobs=None,
             correlation=False,
-            cluster=False,
             l1_c_grid=[0.5, 1.0],
             l1_jobs=2,
         )
@@ -1564,3 +1557,24 @@ class TestGridCLI:
         assert sum(r["selected"] for r in grid["results"]) == 1
         assert grid["selected_probe"] == f"{out}.C{grid['selected_C']}"
         assert all(r["saved_json"] for r in grid["results"])
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["hprobes", "fit", "--features", "f", "--output", "o", "--cluster"],
+        ["hprobes", "moe-fit", "--features", "f", "--output", "o", "--cluster"],
+        ["hprobes", "moe", "--model", "m", "--data", "d", "--cluster"],
+        ["hprobes", "run", "--model", "m", "--data", "d", "--cluster"],
+    ],
+)
+def test_cluster_flag_removed(monkeypatch, capsys, argv):
+    import sys
+
+    from hprobes import cli
+
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "unrecognized arguments: --cluster" in capsys.readouterr().err

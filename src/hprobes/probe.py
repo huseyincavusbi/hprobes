@@ -805,78 +805,6 @@ def _run_correlation_check(
     }
 
 
-def _select_cluster_representatives(
-    X_train: np.ndarray,
-    correlation_threshold: float = 0.3,
-    max_features_for_corr: int = 2000,
-) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Hierarchical clustering on correlations, pick one rep per cluster.
-
-    Returns (representative_indices, cluster_info) where indices are positions
-    within the top-k feature space. When ``n_features > max_features_for_corr``,
-    clusters a deterministic uniform subsample spanning the full feature index
-    range; ``cluster_info["n_features_clustered"]`` records the clustered count.
-    """
-    if max_features_for_corr < 1:
-        raise ValueError(f"max_features_for_corr must be >= 1, got {max_features_for_corr}")
-    n_features = X_train.shape[1]
-    if n_features <= 1:
-        return np.arange(n_features), {
-            "n_features_raw": n_features,
-            "n_features_clustered": n_features,
-            "n_clusters": n_features,
-            "cluster_sizes": [1] * n_features,
-            "method": "cluster",
-        }
-
-    from scipy.cluster.hierarchy import fcluster, linkage
-
-    if n_features > max_features_for_corr:
-        # Cover the full index range evenly. Floor-step subsampling
-        # (arange(0, n, n // cap)[:cap]) truncates the tail for moderate n
-        # (e.g. 5840 -> only even indices up to 3998, dropping 66% of columns).
-        idx_sampled = np.linspace(0, n_features - 1, num=max_features_for_corr, dtype=int)
-        X_sub = X_train[:, idx_sampled]
-    else:
-        X_sub = X_train
-        idx_sampled = np.arange(n_features)
-
-    # Constant columns make np.corrcoef emit NaN; treat them as uncorrelated so
-    # clustering still receives a finite distance matrix (e.g. unused MoE experts).
-    with np.errstate(invalid="ignore", divide="ignore"):
-        corr = np.abs(np.corrcoef(X_sub.T))
-        corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
-    np.fill_diagonal(corr, 0)
-    dist = 1 - corr
-    np.fill_diagonal(dist, 0)
-
-    Z = linkage(dist[np.triu_indices_from(dist, k=1)], method="average")
-    clusters = fcluster(Z, t=1 - correlation_threshold, criterion="distance")
-
-    n_clusters = max(clusters)
-    reps = np.zeros(n_clusters, dtype=int)
-    for c in range(1, n_clusters + 1):
-        members = idx_sampled[clusters == c]
-        if len(members) == 1:
-            reps[c - 1] = members[0]
-        else:
-            variances = X_train[:, members].var(axis=0)
-            reps[c - 1] = members[np.argmax(variances)]
-
-    reps.sort()
-    cluster_sizes = [int(np.sum(clusters == c)) for c in range(1, n_clusters + 1)]
-
-    info = {
-        "n_features_raw": n_features,
-        "n_features_clustered": int(len(idx_sampled)),
-        "n_clusters": n_clusters,
-        "cluster_sizes": cluster_sizes,
-        "correlation_threshold": correlation_threshold,
-        "method": "cluster",
-    }
-    return reps, info
-
-
 def _mlp_write_norms(output) -> torch.Tensor:
     """Per-token L2 norms of a block's FFN write (#41.2).
 
@@ -945,7 +873,6 @@ class HProbes:
         check_l2: bool = False,
         stability: bool = False,
         correlation: bool = False,
-        cluster: bool = False,
         strict_memory: bool = False,
         solver: str = "auto",
         stability_n_jobs: Union[int, str, None] = None,
@@ -962,7 +889,6 @@ class HProbes:
         self.check_l2 = check_l2
         self.stability = stability
         self.correlation = correlation
-        self.cluster = cluster
         self.strict_memory = strict_memory
         if solver not in ("auto", "liblinear", "saga", "newton-cd"):
             raise ValueError(
@@ -1007,7 +933,6 @@ class HProbes:
         self._l2_results_: Optional[Dict] = None
         self._stability_results_: Optional[Dict] = None
         self._correlation_results_: Optional[Dict] = None
-        self._cluster_info_: Optional[Dict] = None
 
         # Internal state
         self._layers: List[int] = []
@@ -1210,7 +1135,6 @@ class HProbes:
         self._l2_results_ = None
         self._stability_results_ = None
         self._correlation_results_ = None
-        self._cluster_info_ = None
         self._top_k_reason = None
         self._col_mean = None
         self._col_std = None
@@ -1323,18 +1247,6 @@ class HProbes:
         if mode == "dual-span":
             ans_count = int(artifact.meta["n_answer_rows"])
             self._val_is_answer = np.array([idx < ans_count for idx in val_rows])
-
-        if self.cluster:
-            cluster_reps, self._cluster_info_ = _select_cluster_representatives(X_train)
-            X_train = X_train[:, cluster_reps]
-            X_val = X_val[:, cluster_reps]
-            self._X_val = X_val
-            self._y_val = y_val
-            self._X_train_cache = X_train
-            self._y_train_cache = y_train
-            self._top_k_cluster_reps = self._top_k_idx[cluster_reps]
-            self._top_k_idx_original = self._top_k_idx.copy()
-            self._top_k_idx = self._top_k_cluster_reps
 
         X_train, X_val = self._standardize_dense_features(X_train, X_val)
         self._X_train_cache = X_train
@@ -1477,7 +1389,7 @@ class HProbes:
     ) -> CETTRows:
         """Run the expensive forward phase once; return reusable rows (#26).
 
-        Selection (variance top-k, priors, clustering) and fitting all happen
+        Selection (variance top-k and structural priors) and fitting all happen
         downstream in :meth:`fit_on_features`, so one artifact serves any
         number of refit variants. Labels are computed with ``label_fn`` at
         extraction time, exactly as in the inline path.
@@ -1726,19 +1638,6 @@ class HProbes:
             self.readout_max_new_tokens = int(artifact.meta["max_new_tokens"])
         if artifact.meta.get("causal_max_new_tokens") is not None:
             self._causal_max_new_tokens = int(artifact.meta["causal_max_new_tokens"])
-
-        # --- Phase 2: Cluster-based feature selection (optional) ---
-        if self.cluster:
-            cluster_reps, self._cluster_info_ = _select_cluster_representatives(X_train)
-            X_train = X_train[:, cluster_reps]
-            X_val = X_val[:, cluster_reps]
-            self._X_train_cache = X_train
-            self._y_train_cache = y_train
-            self._X_val = X_val
-            self._y_val = y_val
-            self._top_k_cluster_reps = self._top_k_idx[cluster_reps]
-            self._top_k_idx_original = self._top_k_idx.copy()
-            self._top_k_idx = self._top_k_cluster_reps
 
         # --- Phase 3: L1 probe ---
         _warn_if_memory_heavy(
@@ -2292,19 +2191,6 @@ class HProbes:
         # Evaluation protocol: answer-token rows only (strip non-answer controls)
         ans_count = int(artifact.meta["n_answer_rows"])
         self._val_is_answer = np.array([idx < ans_count for idx in val_rows])
-
-        # --- Cluster-based feature selection (optional) ---
-        if self.cluster:
-            cluster_reps, self._cluster_info_ = _select_cluster_representatives(X_train)
-            X_train = X_train[:, cluster_reps]
-            X_val = X_val[:, cluster_reps]
-            self._X_val = X_val
-            self._y_val = y_val
-            self._X_train_cache = X_train
-            self._y_train_cache = y_train
-            self._top_k_cluster_reps = self._top_k_idx[cluster_reps]
-            self._top_k_idx_original = self._top_k_idx.copy()
-            self._top_k_idx = self._top_k_cluster_reps
 
         _warn_if_memory_heavy(
             X_train.shape[0],
@@ -2916,7 +2802,6 @@ class HProbes:
             solver=self.solver,
             check_l2=self.check_l2,
             correlation=self.correlation,
-            cluster=self.cluster,
         )
         if routing_baseline:
             self.moe_["routing_baseline"] = fit_moe_probe(
@@ -3678,8 +3563,6 @@ class HProbes:
             out["stability"] = self._stability_results_
         if self._correlation_results_ is not None:
             out["correlation"] = self._correlation_results_
-        if self._cluster_info_ is not None:
-            out["cluster"] = self._cluster_info_
         if self._val_samples:
             out["val_samples"] = self._val_samples
             out["val_prompts"] = self._val_prompts
@@ -3791,7 +3674,6 @@ class HProbes:
             "check_l2": self.check_l2,
             "stability": self.stability,
             "correlation": self.correlation,
-            "cluster": self.cluster,
             "n_h_neurons": self.n_neurons_,
             "n_iter": _clf_n_iter(self._clf),
         }

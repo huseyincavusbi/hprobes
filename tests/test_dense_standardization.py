@@ -141,9 +141,9 @@ class TestDenseStandardization:
         np.testing.assert_allclose(probe._clf.coef_, seq._clf.coef_)
         assert probe.h_neurons_ == seq.h_neurons_
 
-    def test_cluster_standardization_shapes_match(self):
+    def test_standardization_shapes_match(self):
         art = _artifact("live", n=80, n_features=6, scale=0.005)
-        probe = HProbes(None, None, l1_C=1.0, top_k=0, validation_split=0.2, seed=42, cluster=True)
+        probe = HProbes(None, None, l1_C=1.0, top_k=0, validation_split=0.2, seed=42)
         probe.fit_on_features(art, options_key="options")
         n_cols = probe._X_train_cache.shape[1]
         assert probe._col_mean.shape == (n_cols,)
@@ -152,8 +152,6 @@ class TestDenseStandardization:
         assert np.all(probe._col_std > 0)
         assert np.all(np.isfinite(probe._X_train_cache))
         np.testing.assert_allclose(probe._X_train_cache.mean(axis=0), 0.0, atol=1e-5)
-        assert probe._cluster_info_ is not None
-        assert probe._cluster_info_["n_features_clustered"] == 6
 
     def test_standardization_persists_through_save_load(self):
         from test_probe import MODEL, TOK

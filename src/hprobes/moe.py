@@ -42,11 +42,6 @@ GATE_APPLIED_INSIDE = {"olmoe"}
 #   expected     -- sum(|x| * gate) / n_samples: gate-weighted expected contribution
 _MOE_SCORES = ("variance", "mean_abs", "conditional", "expected")
 
-# MoE --cluster clusters the full design matrix while it fits this budget.
-# Default fusion=concat design is top_k 2000 + 30*128 routing = 5840 columns.
-# Larger designs fall back to uniform full-range subsampling (see probe.py).
-_MOE_CLUSTER_MAX_FEATURES = 8192
-
 
 @dataclass
 class MoESketch:
@@ -1048,25 +1043,12 @@ def _subset_moe_features(artifact: "_MoEFeatures", idx: np.ndarray) -> "_MoEFeat
     )
 
 
-def _select_moe_cluster_representatives(
-    X: np.ndarray,
-) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Cluster the MoE design matrix, using its full width up to the safety cap."""
-    from .probe import _select_cluster_representatives
-
-    if X.shape[1] <= 1:
-        return _select_cluster_representatives(X)
-    cap = min(int(X.shape[1]), _MOE_CLUSTER_MAX_FEATURES)
-    return _select_cluster_representatives(X, max_features_for_corr=cap)
-
-
 def _fit_selected_moe_features(
     artifact: "_MoEFeatures",
     l1_C: float,
     seed: int,
     fusion: str = "concat",
     routing_only: bool = False,
-    cluster: bool = False,
     solver: str = "auto",
 ) -> set[str]:
     """Fit the same L1 on a resampled artifact; return selected feature names."""
@@ -1085,12 +1067,6 @@ def _fit_selected_moe_features(
     X, names, _ = _moe_design_matrix(artifact, fusion=fusion, routing_only=routing_only)
     if X.shape[1] == 0:
         return set()
-    if cluster:
-        reps, _ = _select_moe_cluster_representatives(X)
-        X = X[:, reps]
-        names = [names[int(i)] for i in reps]
-        if X.shape[1] == 0:
-            return set()
 
     resolved = _resolve_solver(solver or "auto")
     _require_solver_available(resolved)
@@ -1112,7 +1088,6 @@ def _run_moe_stability_check(
     n_features: int,
     fusion: str = "concat",
     routing_only: bool = False,
-    cluster: bool = False,
     n_runs: int = 5,
     base_seed: int = 42,
     n_jobs: Union[int, str, None] = None,
@@ -1149,7 +1124,6 @@ def _run_moe_stability_check(
             seed=base_seed + seed_offset + 1,
             fusion=fusion,
             routing_only=routing_only,
-            cluster=cluster,
             solver=solver,
         )
 
@@ -1230,7 +1204,6 @@ def fit_moe_probe(
     solver: str = "auto",
     check_l2: bool = False,
     correlation: bool = False,
-    cluster: bool = False,
 ) -> Dict[str, Any]:
     """Fit a probe on decision-token MoE features (#41).
 
@@ -1243,14 +1216,10 @@ def fit_moe_probe(
     resamples samples, rebuilds the design, refits L1, and records the named
     selected features. ``stability_n_jobs`` uses the dense resolver.
 
-    ``check_l2``, ``correlation``, and ``cluster`` mirror the dense probe
-    diagnostics on the MoE design matrix. ``cluster`` selects one
-    representative per correlated feature group before L1 (and is applied
-    inside each stability replicate too) using the full design width up to
-    ``_MOE_CLUSTER_MAX_FEATURES`` (the default concat design is 5840 columns);
-    ``l2`` and ``correlation`` run on the final L1 design/selection. Note
-    ``validation_split`` is recorded for parity but MoE fits use the full
-    design matrix, so diagnostics operate on the same matrix as the fit.
+    ``check_l2`` and ``correlation`` mirror the dense probe diagnostics on
+    the MoE design matrix. Note ``validation_split`` is recorded for parity
+    but MoE fits use the full design matrix, so diagnostics operate on the
+    same matrix as the fit.
 
     ``top_k=0`` in ``capture_meta`` keeps **all** candidates (no global cap),
     matching the dense path's "0 = all features" convention.
@@ -1261,14 +1230,9 @@ def fit_moe_probe(
     )
 
     y = np.asarray(artifact.labels)
-    X, names, design = _moe_design_matrix(artifact, fusion=fusion, routing_only=routing_only)
-    X_fit = X
-    names_fit = names
-    cluster_info = None
-    if cluster:
-        reps, cluster_info = _select_moe_cluster_representatives(X)
-        X_fit = X[:, reps]
-        names_fit = [names[int(i)] for i in reps]
+    X_fit, names_fit, design = _moe_design_matrix(
+        artifact, fusion=fusion, routing_only=routing_only
+    )
 
     metrics = _probe_metrics(X_fit, y, l1_C, seed, solver=solver)
     metrics["feature_names"] = names_fit
@@ -1278,8 +1242,6 @@ def fit_moe_probe(
         metrics["kind"] = "neuron"
         metrics["n_candidates"] = design["n_candidates"]
         metrics["layers"] = artifact.capture_meta["layers"]
-    if cluster:
-        metrics["cluster"] = cluster_info
 
     selected = [int(i) for i in metrics.get("selected", [])]
     if check_l2 and selected:
@@ -1303,7 +1265,6 @@ def fit_moe_probe(
             n_features=int(X_fit.shape[1]),
             fusion=fusion,
             routing_only=routing_only,
-            cluster=cluster,
             n_runs=stability_runs,
             base_seed=seed,
             n_jobs=stability_n_jobs,
