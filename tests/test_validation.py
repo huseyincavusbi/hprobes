@@ -13,6 +13,48 @@ def _make_Xy(predictor_idx: int = 0, n_samples: int = 100, n_features: int = 10)
     return X, y
 
 
+def _reference_correlation_check(l1_selected_idxs, X_train):
+    """Scalar reference implementation retained for equivalence tests."""
+    n_features = X_train.shape[1]
+    max_corrs = []
+    high_corrs = 0
+    for idx in l1_selected_idxs:
+        hn_acts = X_train[:, int(idx)]
+        hn_std = float(np.std(hn_acts))
+        if hn_std < 1e-8:
+            max_corrs.append(0.0)
+            continue
+        hn_centered = hn_acts - hn_acts.mean()
+        hn_norm = float(np.sqrt(np.dot(hn_centered, hn_centered)))
+        best = 0.0
+        for j in range(n_features):
+            if j == idx:
+                continue
+            col = X_train[:, j]
+            col_std = float(np.std(col))
+            if col_std < 1e-8:
+                continue
+            col_centered = col - col.mean()
+            col_norm = float(np.sqrt(np.dot(col_centered, col_centered)))
+            r = float(np.dot(hn_centered, col_centered) / (hn_norm * col_norm + 1e-10))
+            r_abs = abs(r)
+            if r_abs > best:
+                best = r_abs
+        max_corrs.append(round(best, 4))
+        if best > 0.7:
+            high_corrs += 1
+    return {
+        "max_correlations": max_corrs,
+        "n_neurons": len(l1_selected_idxs),
+        "n_high_correlation": high_corrs,
+        "interpretation": (
+            "All H-Neurons have low max correlation — genuinely unique features"
+            if high_corrs == 0
+            else f"{high_corrs}/{len(l1_selected_idxs)} H-Neurons have high max correlation — from correlated clusters"
+        ),
+    }
+
+
 class TestL2Check:
     def test_strong_signal_dominates(self):
         """Feature 0 is the sole predictor → L2 top-1 must be index 0."""
@@ -117,6 +159,79 @@ class TestCorrelationCheck:
             "correlated clusters" in result["interpretation"].lower()
             or result["n_high_correlation"] > 0
         )
+
+    def test_matches_scalar_reference(self):
+        """Chunked BLAS path matches the scalar reference implementation."""
+        rng = np.random.RandomState(7)
+        for dtype in (np.float64, np.float32):
+            X = rng.randn(120, 73).astype(dtype)
+            X[:, 9] = X[:, 3] * 0.98 + rng.randn(120).astype(dtype) * 0.02
+            X[:, 14] = X[:, 3] * 0.75
+            X[:, 21] = 5.0
+            X[:, 40] = X[:, 3] * 0.701
+            selected = np.array([0, 3, 9, 14, 21, 40, 72])
+            expected = _reference_correlation_check(selected, X)
+            result = _run_correlation_check(selected, X, chunk_size=11)
+            assert result == expected
+
+    def test_chunk_size_invariance(self):
+        """Results do not depend on feature chunk boundaries."""
+        rng = np.random.RandomState(11)
+        X = rng.randn(80, 37)
+        selected = np.array([0, 16, 17, 36])
+        baseline = _run_correlation_check(selected, X)
+        for chunk_size in (1, 4, 16, 17, 36, 1000):
+            assert _run_correlation_check(selected, X, chunk_size=chunk_size) == baseline
+
+    def test_non_contiguous_input_and_constant_columns(self):
+        """Non-contiguous slices and mixed constant columns stay finite/correct."""
+        rng = np.random.RandomState(23)
+        X = rng.randn(90, 60)[:, ::2]
+        X[:, 4] = 3.0
+        X[:, 0] = -2.0
+        selected = np.array([0, 4, 7, 29])
+        expected = _reference_correlation_check(selected, X)
+        result = _run_correlation_check(selected, X, chunk_size=5)
+        assert result == expected
+        assert result["max_correlations"][0] == 0.0
+        assert result["max_correlations"][1] == 0.0
+        assert all(np.isfinite(result["max_correlations"]))
+
+    def test_self_correlation_excluded_across_chunk_boundaries(self):
+        """A selected feature's self-correlation is never counted as its max."""
+        rng = np.random.RandomState(3)
+        X = rng.randn(100, 8)
+        X[:, 2] *= 50.0
+        for chunk_size in (1, 2, 3, 8):
+            result = _run_correlation_check(np.array([2]), X, chunk_size=chunk_size)
+            assert result["max_correlations"][0] < 0.8
+
+    def test_high_corr_count_uses_unrounded_best(self):
+        """A true |r| just over 0.7 counts as high even if rounded to 0.7."""
+        t = np.arange(100, dtype=np.float64)
+        a = t - t.mean()
+        a /= np.linalg.norm(a)
+        rng = np.random.RandomState(1)
+        noise = rng.randn(100)
+        noise -= noise.mean()
+        noise -= np.dot(noise, a) * a
+        noise /= np.linalg.norm(noise)
+        r = 0.70004
+        b = r * a + np.sqrt(1.0 - r * r) * noise
+        result = _run_correlation_check(np.array([0]), np.column_stack([a, b]))
+        assert result["max_correlations"] == [0.7]
+        assert result["n_high_correlation"] == 1
+
+    def test_empty_selected_returns_empty(self):
+        result = _run_correlation_check(np.array([], dtype=int), np.ones((10, 3)))
+        assert result == {
+            "max_correlations": [],
+            "n_neurons": 0,
+            "n_high_correlation": 0,
+            "interpretation": (
+                "All H-Neurons have low max correlation — genuinely unique features"
+            ),
+        }
 
 
 class TestRandomBaseline:
