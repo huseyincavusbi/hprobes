@@ -107,7 +107,6 @@ def _probe_kwargs(probe: Any) -> Dict[str, Any]:
         "check_l2": probe.check_l2,
         "stability": probe.stability,
         "correlation": probe.correlation,
-        "cluster": probe.cluster,
         "strict_memory": probe.strict_memory,
         "solver": probe.solver,
         "stability_n_jobs": probe.stability_n_jobs,

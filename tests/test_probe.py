@@ -388,6 +388,33 @@ class TestSaveLoadTransfer:
             assert loaded.n_neurons_ == _PROBE.n_neurons_
             assert loaded.h_neurons_ == _PROBE.h_neurons_
 
+    def test_legacy_clustered_probe_loads_and_scores(self, tmp_path):
+        p = HProbes(MODEL, TOK, l1_C=10)
+        p.fit(SAMPLES, options_key="options", answer_key="answer")
+        p.score()
+        base = str(tmp_path / "legacy_clustered_probe")
+        p.save(base)
+        json_path = Path(base + ".json")
+        data = json.loads(json_path.read_text())
+        data["config"]["cluster"] = True
+        data["cluster"] = {
+            "n_features_raw": p._n_features,
+            "n_features_clustered": min(2000, p._n_features),
+            "n_clusters": p._n_features,
+            "cluster_sizes": [1] * p._n_features,
+            "correlation_threshold": 0.3,
+            "method": "cluster",
+        }
+        json_path.write_text(json.dumps(data))
+
+        loaded = HProbes.load(base, MODEL, TOK)
+        assert loaded.is_fitted_
+        assert loaded.h_neurons_ == p.h_neurons_
+        assert not hasattr(loaded, "cluster")
+        result = loaded.score_on(SAMPLES, options_key="options", answer_key="answer")
+        assert "auroc" in result
+        assert "balanced_accuracy" in result
+
     def test_load_missing_file_raises(self):
         with pytest.raises(FileNotFoundError):
             HProbes.load("/nonexistent/probe", MODEL, TOK)
