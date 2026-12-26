@@ -1579,6 +1579,7 @@ class TestSolverFallback:
         assert prov["parent"]["extract_provenance_sha256"]
         assert "scikit-learn" in prov["environment"]["packages"]
 
+    @pytest.mark.filterwarnings("ignore:The solver 'liblinear' was deprecated.*:FutureWarning")
     def test_legacy_liblinear_probe_loads_and_scores_when_solver_unavailable(
         self, tmp_path, monkeypatch
     ):

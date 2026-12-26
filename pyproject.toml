@@ -52,6 +52,9 @@ packages = ["src/hprobes"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: long-running determinism and stability tests",
+]
 
 [tool.ruff]
 line-length = 100
