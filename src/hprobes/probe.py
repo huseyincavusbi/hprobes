@@ -560,7 +560,7 @@ def _run_l2_check(
     y_train: np.ndarray,
     l1_C: float,
     seed: int,
-    solver: str = "liblinear",
+    solver: str = "newton-cd",
 ) -> Dict[str, Any]:
     """L2 collinearity check: compare L1-selected features against L2 weight ranking.
 
@@ -623,7 +623,7 @@ def _run_stability_check(
     l1_C: float,
     n_runs: int = 5,
     base_seed: int = 42,
-    solver: str = "liblinear",
+    solver: str = "newton-cd",
     n_jobs: Union[int, str, None] = None,
 ) -> Dict[str, Any]:
     """Bootstrap stability: refit L1 on bootstrapped versions of X_train, compare neurons.
@@ -638,7 +638,7 @@ def _run_stability_check(
     from joblib import Parallel, delayed
 
     n_samples = X_train.shape[0]
-    requested_solver = "liblinear" if solver is None else solver
+    requested_solver = "newton-cd" if solver is None else solver
     effective_solver = _resolve_solver(requested_solver)
 
     def _fit_one(seed_offset: int):
@@ -1088,7 +1088,7 @@ class HProbes:
                 y_train,
                 self.l1_C,
                 self.seed,
-                solver=self.solver_ or "liblinear",
+                solver=self.solver_ or "newton-cd",
             )
         if self.stability and self.n_neurons_ > 0:
             self._stability_results_ = _run_stability_check(
@@ -1097,7 +1097,7 @@ class HProbes:
                 self.l1_C,
                 n_runs=5,
                 base_seed=self.seed,
-                solver=self.solver_ or "liblinear",
+                solver=self.solver_ or "newton-cd",
                 n_jobs=self.stability_n_jobs,
             )
         if self.correlation and self.n_neurons_ > 0:
@@ -3289,7 +3289,7 @@ class HProbes:
 
         # Random neuron baseline — same N neurons, same probe, same hyperparams
         rand_auroc, rand_bal_acc = None, None
-        rand_solver = self.solver_ or "liblinear"
+        rand_solver = self.solver_ or "newton-cd"
         baseline_ok = self.n_neurons_ > 0 and _is_solver_available(rand_solver)
         if self.n_neurons_ > 0 and not baseline_ok:
             print(
@@ -3969,7 +3969,7 @@ class HProbes:
         bal_acc = balanced_accuracy_score(y_arr, preds)
 
         rand_auroc = None
-        rand_solver = self.solver_ or "liblinear"
+        rand_solver = self.solver_ or "newton-cd"
         baseline_ok = self.n_neurons_ > 0 and _is_solver_available(rand_solver)
         if self.n_neurons_ > 0 and not baseline_ok:
             print(
@@ -4233,7 +4233,7 @@ class HProbes:
             bal_acc = None
 
         rand_auroc = None
-        rand_solver = self.solver_ or "liblinear"
+        rand_solver = self.solver_ or "newton-cd"
         baseline_ok = self.n_neurons_ > 0 and _is_solver_available(rand_solver)
         if self.n_neurons_ > 0 and not baseline_ok:
             print(
