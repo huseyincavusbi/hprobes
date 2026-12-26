@@ -1579,15 +1579,18 @@ class TestSolverFallback:
         assert prov["parent"]["extract_provenance_sha256"]
         assert "scikit-learn" in prov["environment"]["packages"]
 
-    @pytest.mark.filterwarnings("ignore:The solver 'liblinear' was deprecated.*:FutureWarning")
     def test_legacy_liblinear_probe_loads_and_scores_when_solver_unavailable(
         self, tmp_path, monkeypatch
     ):
         import hprobes.probe as probe_mod
 
-        p = HProbes(MODEL, TOK, l1_C=10, solver="liblinear")
+        p = HProbes(MODEL, TOK, l1_C=10)  # auto -> newton-cd
         p.fit(SAMPLES, options_key="options", answer_key="answer")
+        assert p.solver_ == "newton-cd"
         p.score()
+        # Simulate a saved legacy artifact without fitting with the deprecated solver.
+        p.solver = "liblinear"
+        p.solver_ = "liblinear"
         base = str(tmp_path / "legacy_probe")
         p.save(base)
         monkeypatch.setattr(probe_mod, "_is_solver_available", lambda solver: solver != "liblinear")
@@ -1717,6 +1720,7 @@ class TestStabilityNJobs:
         one = _run_stability_check(X, y, 1.0, n_runs=3, base_seed=0, n_jobs=1)
         two = _run_stability_check(X, y, 1.0, n_runs=3, base_seed=0, n_jobs=2)
         assert one == two
+        assert one["solver"] == "newton-cd"
 
 
 class TestStabilityThreadingEngine:
